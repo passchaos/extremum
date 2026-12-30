@@ -759,3 +759,185 @@ test "subtree node exact-GMI stops cleanly on cut, time, and node budgets" {
     try std.testing.expectEqual(milp.Status.node_limit, s_node.status);
     try std.testing.expect(s_node.exact_gmi_stats.stopped_budget > 0);
 }
+
+test "exact_presolve with exact_gmi=false recovers 1-ULP non-dyadic boundary fl_down(1/5) -> 0.2" {
+    // Regression test for v0.1.5 audit observation #1:
+    // min z + x s.t. 5*z >= 1, x in {0, 1}, z in [0, 10] continuous.
+    // exact_presolve = true tightens z.lower from 0 to fl_down(1/5) = 0.19999999999999998 (1 ULP below 1/5).
+    // When fixed-integer repair returns z = fl_down(1/5), 5 * fl_down(1/5) < 1 fails zero-tolerance
+    // record(), and recordContinuousNeighbors (now enabled for exact_presolve even when exact_gmi = false!)
+    // steps +1 ULP to z = 0.2 (where 5 * 0.2 > 1 in binary64, passing zero-tolerance feasible())!
+    var m = model.Model.init(g);
+    defer m.deinit();
+    _ = try m.addBinary(1);
+    _ = try m.addVar(0, 10, 1);
+    _ = try m.addConstraint(&.{.{ .variable = 1, .coefficient = 5 }}, 1, model.inf);
+
+    for ([_]usize{ 1, 4 }) |threads| {
+        var sol = try m.solveMilp(.{
+            .cuts = false,
+            .pump_iterations = 0,
+            .threads = threads,
+            .exact_presolve = true,
+            .exact_gmi = false,
+            .exact_dual_bound = true,
+        });
+        defer sol.deinit();
+        try std.testing.expectEqual(milp.Status.optimal, sol.status);
+        try std.testing.expect(milp.feasible(&m, sol.x, 0, true));
+        try std.testing.expectEqual(@as(f64, 0), sol.x[0]);
+        try std.testing.expectEqual(@as(f64, 0.2), sol.x[1]);
+        try std.testing.expectApproxEqAbs(@as(f64, 0.2), sol.objective, 1e-15);
+    }
+}
+
+test "reliability=1 performs pre-observation strong probe on unobserved candidates and maintains 1T == 4T" {
+    // Regression test for v0.1.5 audit observation #2:
+    // With two unobserved fractional binary variables at root and `reliability = 1, strong_candidates = 2`,
+    // `.reliability` must evaluate BOTH candidates at root (root=1 + 2*2=4 child relaxations >= 5 nodes on root step),
+    // whereas `.pseudocost` evaluates only the single chosen candidate (root=1 + 2=3 nodes when children are integral!).
+    var m = model.Model.init(g);
+    defer m.deinit();
+    _ = try m.addBinary(-5);
+    _ = try m.addBinary(-4);
+    _ = try m.addBinary(-3);
+    _ = try m.addConstraint(&.{ .{ .variable = 0, .coefficient = 2 }, .{ .variable = 1, .coefficient = 2 } }, -model.inf, 1);
+    _ = try m.addConstraint(&.{ .{ .variable = 1, .coefficient = 2 }, .{ .variable = 2, .coefficient = 2 } }, -model.inf, 1);
+    _ = try m.addConstraint(&.{ .{ .variable = 0, .coefficient = 2 }, .{ .variable = 2, .coefficient = 2 } }, -model.inf, 1);
+
+    var s_pc = try m.solveMilp(.{ .cuts = false, .pump_iterations = 0, .branching = .pseudocost });
+    defer s_pc.deinit();
+    var s_rel1_1t = try m.solveMilp(.{ .cuts = false, .pump_iterations = 0, .branching = .reliability, .reliability = 1, .strong_candidates = 2, .threads = 1 });
+    defer s_rel1_1t.deinit();
+    var s_rel1_4t = try m.solveMilp(.{ .cuts = false, .pump_iterations = 0, .branching = .reliability, .reliability = 1, .strong_candidates = 2, .threads = 4 });
+    defer s_rel1_4t.deinit();
+
+    try std.testing.expectEqual(milp.Status.optimal, s_rel1_1t.status);
+    try std.testing.expectEqual(s_pc.objective, s_rel1_1t.objective);
+    // `reliability = 1` with `strong_candidates = 2` probes the 2nd unobserved candidate at root (unlike pseudocost)!
+    try std.testing.expect(s_rel1_1t.nodes > s_pc.nodes);
+    try std.testing.expectEqual(s_rel1_1t.nodes, s_rel1_4t.nodes);
+    try std.testing.expectEqual(@as(u64, @bitCast(s_rel1_1t.objective)), @as(u64, @bitCast(s_rel1_4t.objective)));
+}
+
+test "exact 0-1 binary probing deduces forced fixings, global conflicts, and branch-union continuous bounds" {
+    // 1. One-sided conflict fixing where plain FBBT cannot fix b:
+    //    b in {0, 1}, y integer in [0, 3]:
+    //      2*y - 4*b >= -3   (b=0 => 2*y >= -3 => y >= 0; b=1 => 2*y >= 1 => y >= 1)
+    //      2*y + 6*b <= 7    (b=0 => 2*y <= 7 => y <= 3; b=1 => 2*y <= 1 => y <= 0 -> contradicts y >= 1!)
+    //    Plain FBBT alone keeps y in [0, 3] and b in [0, 1] (since 6*b <= 7 - 0 => b <= 1 and 4*b <= 6 + 3 => b <= 1).
+    //    With `probe_binary = true`: probing b = 1 derives y >= 1 and y <= 0 -> contradiction!
+    //    So probing fixes b = 0!
+    var m1 = model.Model.init(g);
+    defer m1.deinit();
+    _ = try m1.addBinary(-5); // b
+    _ = try m1.addInteger(0, 3, 1); // y
+    _ = try m1.addConstraint(&.{ .{ .variable = 1, .coefficient = 2 }, .{ .variable = 0, .coefficient = -4 } }, -3, model.inf);
+    _ = try m1.addConstraint(&.{ .{ .variable = 1, .coefficient = 2 }, .{ .variable = 0, .coefficient = 6 } }, -model.inf, 7);
+
+    var no_probe = try rp.presolve(g, &m1, .{ .probe_binary = false }, null);
+    defer no_probe.deinit();
+    try std.testing.expectEqual(@as(f64, 0), no_probe.tightened.variables.items[0].lower);
+    try std.testing.expectEqual(@as(f64, 1), no_probe.tightened.variables.items[0].upper);
+
+    var pstats = rp.Stats{};
+    var with_probe = try rp.presolve(g, &m1, .{ .probe_binary = true }, &pstats);
+    defer with_probe.deinit();
+    try std.testing.expectEqual(rp.Status.tightened, with_probe.status);
+    try std.testing.expect(try with_probe.verify(&m1));
+    try std.testing.expectEqual(@as(f64, 0), with_probe.tightened.variables.items[0].lower);
+    try std.testing.expectEqual(@as(f64, 0), with_probe.tightened.variables.items[0].upper);
+    try std.testing.expectEqual(@as(usize, 1), pstats.probe_fixings);
+
+    // 2. Both branches contradict -> global infeasibility (`binary_probe_conflict`)!
+    //    2*y + 2*b = 1 with b in {0, 1}, y integer in [0, 2]:
+    //    b=0 => 2*y = 1 (infeasible); b=1 => 2*y = -1 (infeasible)!
+    //    Plain FBBT sees 2*y in [-1, 1] => y in [0, 0] and 2*b in [1 - 0, 1 - 0] => wait: plain FBBT catches 2*b=1!
+    //    Use 2 integer vars y1, y2 so plain FBBT cannot fix b:
+    //      b = 0 => 2*y1 = 1 (via 2*y1 + 4*b >= 1 and 2*y1 - 4*b <= 1)
+    //      b = 1 => 2*y2 = 1 (via 2*y2 - 4*b >= -3 and 2*y2 + 4*b <= 5)
+    var m2 = model.Model.init(g);
+    defer m2.deinit();
+    _ = try m2.addBinary(0); // b
+    _ = try m2.addInteger(0, 2, 0); // y1
+    _ = try m2.addInteger(0, 2, 0); // y2
+    _ = try m2.addConstraint(&.{ .{ .variable = 1, .coefficient = 2 }, .{ .variable = 0, .coefficient = 4 } }, 1, model.inf);
+    _ = try m2.addConstraint(&.{ .{ .variable = 1, .coefficient = 2 }, .{ .variable = 0, .coefficient = -4 } }, -model.inf, 1);
+    _ = try m2.addConstraint(&.{ .{ .variable = 2, .coefficient = 2 }, .{ .variable = 0, .coefficient = -4 } }, -3, model.inf);
+    _ = try m2.addConstraint(&.{ .{ .variable = 2, .coefficient = 2 }, .{ .variable = 0, .coefficient = 4 } }, -model.inf, 5);
+
+    var plain2 = try rp.presolve(g, &m2, .{ .probe_binary = false }, null);
+    defer plain2.deinit();
+    try std.testing.expect(plain2.status != .infeasible);
+
+    var cstats = rp.Stats{};
+    var conf2 = try rp.presolve(g, &m2, .{ .probe_binary = true }, &cstats);
+    defer conf2.deinit();
+    try std.testing.expectEqual(rp.Status.infeasible, conf2.status);
+    try std.testing.expectEqual(rp.ContradictionKind.binary_probe_conflict, conf2.contradiction_kind);
+    try std.testing.expect(try conf2.verify(&m2));
+    try std.testing.expectEqual(@as(usize, 1), cstats.probe_conflicts);
+
+    // MILP `exact_probe = true` certifies infeasibility in 0 relaxation nodes!
+    var sol2 = try m2.solveMilp(.{ .exact_probe = true });
+    defer sol2.deinit();
+    try std.testing.expectEqual(milp.Status.infeasible, sol2.status);
+    try std.testing.expectEqual(@as(usize, 0), sol2.nodes);
+
+    // 3. Both branches feasible -> outward union `[min(lo0, lo1), max(hi0, hi1)]` tightens non-dyadic continuous var!
+    //    b in {0, 1}, z in [0, 10] continuous:
+    //      b = 0 => 3*z in [1, 2] (z in [1/3, 2/3])
+    //      b = 1 => 5*z in [2, 4] (z in [2/5, 4/5])
+    //    Encode with big-M = 30:
+    //      3*z + 30*b >= 1,  3*z - 30*b <= 2
+    //      5*z - 50*b >= -48, 5*z + 50*b <= 54
+    //    Plain FBBT keeps z in [0, 10] because big-M = 30/50 makes each row redundant on [0, 1]!
+    //    Probing b = 0 gives z in [fl_down(1/3), fl_up(2/3)]; probing b = 1 gives z in [fl_down(2/5), fl_up(4/5)].
+    //    Union gives z in [fl_down(1/3), fl_up(4/5)] — containing BOTH (0, 1/3) and (1, 4/5)!
+    var m3 = model.Model.init(g);
+    defer m3.deinit();
+    _ = try m3.addBinary(0);
+    _ = try m3.addVar(0, 10, 1);
+    _ = try m3.addConstraint(&.{ .{ .variable = 1, .coefficient = 3 }, .{ .variable = 0, .coefficient = 30 } }, 1, model.inf);
+    _ = try m3.addConstraint(&.{ .{ .variable = 1, .coefficient = 3 }, .{ .variable = 0, .coefficient = -30 } }, -model.inf, 2);
+    _ = try m3.addConstraint(&.{ .{ .variable = 1, .coefficient = 5 }, .{ .variable = 0, .coefficient = -50 } }, -48, model.inf);
+    _ = try m3.addConstraint(&.{ .{ .variable = 1, .coefficient = 5 }, .{ .variable = 0, .coefficient = 50 } }, -model.inf, 54);
+
+    var plain3 = try rp.presolve(g, &m3, .{ .probe_binary = false }, null);
+    defer plain3.deinit();
+    try std.testing.expectEqual(@as(f64, 0), plain3.tightened.variables.items[1].lower);
+    try std.testing.expectEqual(@as(f64, 10), plain3.tightened.variables.items[1].upper);
+
+    var ustats = rp.Stats{};
+    var union3 = try rp.presolve(g, &m3, .{ .probe_binary = true }, &ustats);
+    defer union3.deinit();
+    try std.testing.expectEqual(rp.Status.tightened, union3.status);
+    try std.testing.expect(try union3.verify(&m3));
+    const z_lo = union3.tightened.variables.items[1].lower;
+    const z_hi = union3.tightened.variables.items[1].upper;
+    try std.testing.expect(z_lo > 0.3 and wideLe(fd(z_lo), wn(1, 3)));
+    try std.testing.expect(z_hi < 0.9 and wideLe(wn(4, 5), fd(z_hi)));
+    try std.testing.expect(ustats.probe_bound_tightenings >= 2);
+    try std.testing.expect(sourceSatisfiedWide(&union3.tightened, &.{ wn(0, 1), wn(1, 3) }));
+    try std.testing.expect(sourceSatisfiedWide(&union3.tightened, &.{ wn(1, 1), wn(4, 5) }));
+}
+
+fn oomBinaryProbing(a: std.mem.Allocator) !void {
+    var m = model.Model.init(a);
+    defer m.deinit();
+    _ = try m.addBinary(-5);
+    _ = try m.addInteger(0, 3, 1);
+    _ = try m.addConstraint(&.{ .{ .variable = 1, .coefficient = 2 }, .{ .variable = 0, .coefficient = 2 } }, 3, model.inf);
+    _ = try m.addConstraint(&.{ .{ .variable = 1, .coefficient = 2 }, .{ .variable = 0, .coefficient = 6 } }, -model.inf, 7);
+    const st = rp.tightenInPlace(&m, .{ .probe_binary = true }, null) catch |err| {
+        try std.testing.expectEqual(@as(f64, 0), m.variables.items[0].lower);
+        try std.testing.expectEqual(@as(f64, 1), m.variables.items[0].upper);
+        return err;
+    };
+    try std.testing.expectEqual(rp.Status.tightened, st);
+    try std.testing.expectEqual(@as(f64, 0), m.variables.items[0].upper);
+}
+
+test "exhaustive OOM exact 0-1 binary probing and tightenInPlace rollback" {
+    try std.testing.checkAllAllocationFailures(g, oomBinaryProbing, .{});
+}

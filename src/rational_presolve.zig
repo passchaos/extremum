@@ -1,5 +1,5 @@
 //! Checked exact-rational feasibility-based bound tightening (FBBT) presolve
-//! over linear source Models.
+//! and opt-in 0–1 binary conflict probing over linear source Models.
 //!
 //! Uses `rational_basis.Rational` (checked `i128` arithmetic):
 //! - Integer and binary variables tighten strictly inward via exact rational
@@ -8,6 +8,11 @@
 //! - Continuous variables tighten via outward binary64 rounding
 //!   (`lo_Q.bounds().lower <= lo_Q`, `hi_Q.bounds().upper >= hi_Q`) so NO
 //!   feasible point in `P` or `P_I` is EVER excluded!
+//! - Opt-in `probe_binary = true` tentatively fixes unfixed binary variables
+//!   `x_j = 0` and `x_j = 1`, running bounded exact-rational FBBT on each
+//!   branch: contradicting branches fix the opposite value (or prove global
+//!   infeasibility when both branches contradict), while two feasible branches
+//!   intersect tightened bounds via outward union `[min(lo_0, lo_1), max(hi_0, hi_1)]`.
 //! - Checked `i128` overflow, unrepresentable dyadic/float endpoints, or time
 //!   budgets stop propagation cleanly without corrupting any already-proved
 //!   bound (`overflow_skips` / `stopped_budget`), while exact rational bound or
@@ -31,6 +36,10 @@ pub const Clock = struct { context: *anyopaque, now: *const fn (*anyopaque) i128
 
 pub const Options = struct {
     max_rounds: usize = 32,
+    probe_binary: bool = false,
+    max_probe_vars: usize = 64,
+    probe_rounds: usize = 8,
+    max_probe_passes: usize = 2,
     clock: ?Clock = null,
     max_time_ns: ?u64 = null,
 };
@@ -47,6 +56,7 @@ pub const ContradictionKind = enum {
     constraint_lower,
     constraint_upper,
     constraint_range,
+    binary_probe_conflict,
 };
 
 pub const Stats = struct {
@@ -56,6 +66,10 @@ pub const Stats = struct {
     tightened_integer: usize = 0,
     tightened_continuous: usize = 0,
     fixed_variables: usize = 0,
+    probed_variables: usize = 0,
+    probe_fixings: usize = 0,
+    probe_bound_tightenings: usize = 0,
+    probe_conflicts: usize = 0,
     infeasible_detected: usize = 0,
     farkas_certified: usize = 0,
     overflow_skips: usize = 0,
@@ -74,6 +88,9 @@ pub const Result = struct {
     rounds: usize = 0,
     tightened_bounds: usize = 0,
     fixed_variables: usize = 0,
+    probed_variables: usize = 0,
+    probe_fixings: usize = 0,
+    probe_bound_tightenings: usize = 0,
     overflow_skips: usize = 0,
     contradiction_kind: ContradictionKind = .none,
     contradiction_index: usize = 0,
@@ -90,7 +107,8 @@ pub const Result = struct {
         return sameModel(&r.source, m);
     }
 
-    /// Independent structural verification against live `m`:
+    /// Independent structural, monotonicity, and domain verification against
+    /// live `m`:
     /// - `source` matches live `m` and is a valid linear model;
     /// - `tightened` preserves dimensions, objective sense/offset, variable
     ///   kinds/costs, and every constraint row identically;
@@ -99,6 +117,9 @@ pub const Result = struct {
     ///   `.integer`/`.binary` (and in `[0, 1]` for `.binary`), and if
     ///   `.unchanged`, identical to `source`;
     /// - if `farkas` is attached on `.infeasible`, replays `farkas.verify(&tightened)`.
+    /// Note on scope: `verify` validates structural/monotonicity/domain
+    /// invariants and replays any attached `FarkasCertificate` allocation-free;
+    /// it does not replay a multi-round FBBT or binary-probing derivation log.
     pub fn verify(r: *const Result, m: *const model.Model) !bool {
         if (!r.matches(m)) return false;
         validateLinearModel(m) catch return false;
@@ -236,8 +257,7 @@ pub fn floorInt(q: R) !R {
     return .{ .num = fl, .den = 1 };
 }
 
-/// Exact rational `a <= b` (`(a - b).num <= 0` when checked subtraction succeeds,
-/// or cross-multiplied in `i256` without any loss of exactness).
+/// Exact rational `a < b` cross-multiplied in `i256` without any overflow or rounding.
 fn rationalLess(a: R, b: R) bool {
     const lhs: i256 = @as(i256, a.num) * @as(i256, b.den);
     const rhs: i256 = @as(i256, b.num) * @as(i256, a.den);
@@ -261,6 +281,26 @@ const ExtBound = struct {
         if (v == model.inf) return pos_inf;
         return .{ .finite = true, .q = try R.fromF64(v) };
     }
+};
+
+const RowExact = struct {
+    ok: bool = false,
+    lo: ExtBound = ExtBound.neg_inf,
+    hi: ExtBound = ExtBound.pos_inf,
+    coeffs: []R = &.{},
+};
+
+const FbbtOutcome = struct {
+    infeasible: bool = false,
+    contradiction_kind: ContradictionKind = .none,
+    contradiction_index: usize = 0,
+    farkas_row_positive: bool = true,
+    rounds_done: usize = 0,
+    tightened_bounds: usize = 0,
+    tightened_int: usize = 0,
+    tightened_cont: usize = 0,
+    overflow_skips: usize = 0,
+    stopped_budget: bool = false,
 };
 
 fn syncVarLower(v: *model.Variable, lo_ext: *ExtBound, q: R, stats: ?*Stats) !bool {
@@ -342,10 +382,307 @@ fn tryAttachBoundFarkas(g: Allocator, work: *const model.Model, stats: ?*Stats) 
     }
 }
 
-/// Run checked exact-rational FBBT on a linear `Model`, returning an owned
+fn initExactBounds(
+    vars: []model.Variable,
+    var_lo: []ExtBound,
+    var_hi: []ExtBound,
+    var_ok: []bool,
+    stats: ?*Stats,
+) struct { infeasible: bool, bad_idx: usize, skips: usize } {
+    @memset(var_ok, false);
+    var skips: usize = 0;
+    for (vars, 0..) |v, j| {
+        const lo = ExtBound.fromLower(v.lower) catch {
+            skips += 1;
+            continue;
+        };
+        const hi = ExtBound.fromUpper(v.upper) catch {
+            skips += 1;
+            continue;
+        };
+        if (lo.finite) noteRational(stats, lo.q);
+        if (hi.finite) noteRational(stats, hi.q);
+        if (lo.finite and hi.finite and rationalLess(hi.q, lo.q)) {
+            return .{ .infeasible = true, .bad_idx = j, .skips = skips };
+        }
+        var_lo[j] = lo;
+        var_hi[j] = hi;
+        var_ok[j] = true;
+    }
+    return .{ .infeasible = false, .bad_idx = 0, .skips = skips };
+}
+
+fn runFbbtRounds(
+    vars: []model.Variable,
+    constraints: []const model.Row,
+    rows_exact: []const RowExact,
+    var_lo: []ExtBound,
+    var_hi: []ExtBound,
+    var_ok: []const bool,
+    max_rounds: usize,
+    options: Options,
+    start: i128,
+    stats: ?*Stats,
+) FbbtOutcome {
+    var out = FbbtOutcome{};
+    round_loop: for (0..max_rounds) |_| {
+        if (options.max_time_ns) |budget_ns| {
+            if (options.clock != null and elapsed(options, start) >= budget_ns) {
+                out.stopped_budget = true;
+                break :round_loop;
+            }
+        }
+        out.rounds_done += 1;
+        var changed_in_round = false;
+
+        row_loop: for (constraints, rows_exact, 0..) |row, re, r_idx| {
+            if (!re.ok) continue;
+
+            if (row.terms.len == 0) {
+                if (re.hi.finite and re.hi.q.num < 0) {
+                    out.infeasible = true;
+                    out.contradiction_kind = .constraint_upper;
+                    out.contradiction_index = r_idx;
+                    out.farkas_row_positive = true;
+                    break :round_loop;
+                }
+                if (re.lo.finite and re.lo.q.num > 0) {
+                    out.infeasible = true;
+                    out.contradiction_kind = .constraint_lower;
+                    out.contradiction_index = r_idx;
+                    out.farkas_row_positive = false;
+                    break :round_loop;
+                }
+                continue;
+            }
+
+            var min_finite = R.zero;
+            var min_inf_count: usize = 0;
+            var min_inf_term: usize = 0;
+
+            var max_finite = R.zero;
+            var max_inf_count: usize = 0;
+            var max_inf_term: usize = 0;
+
+            for (row.terms, re.coeffs, 0..) |t, a_k, k| {
+                if (a_k.isZero()) continue;
+                const j = t.variable;
+                if (!var_ok[j]) continue :row_loop;
+
+                const min_b = if (a_k.num > 0) var_lo[j] else var_hi[j];
+                if (min_b.finite) {
+                    const prod = a_k.mul(min_b.q) catch {
+                        out.overflow_skips += 1;
+                        continue :row_loop;
+                    };
+                    min_finite = min_finite.add(prod) catch {
+                        out.overflow_skips += 1;
+                        continue :row_loop;
+                    };
+                } else {
+                    min_inf_count += 1;
+                    min_inf_term = k;
+                }
+
+                const max_b = if (a_k.num > 0) var_hi[j] else var_lo[j];
+                if (max_b.finite) {
+                    const prod = a_k.mul(max_b.q) catch {
+                        out.overflow_skips += 1;
+                        continue :row_loop;
+                    };
+                    max_finite = max_finite.add(prod) catch {
+                        out.overflow_skips += 1;
+                        continue :row_loop;
+                    };
+                } else {
+                    max_inf_count += 1;
+                    max_inf_term = k;
+                }
+            }
+            noteRational(stats, min_finite);
+            noteRational(stats, max_finite);
+
+            if (min_inf_count == 0 and re.hi.finite and rationalLess(re.hi.q, min_finite)) {
+                out.infeasible = true;
+                out.contradiction_kind = .constraint_upper;
+                out.contradiction_index = r_idx;
+                out.farkas_row_positive = true;
+                break :round_loop;
+            }
+            if (max_inf_count == 0 and re.lo.finite and rationalLess(max_finite, re.lo.q)) {
+                out.infeasible = true;
+                out.contradiction_kind = .constraint_lower;
+                out.contradiction_index = r_idx;
+                out.farkas_row_positive = false;
+                break :round_loop;
+            }
+
+            for (row.terms, re.coeffs, 0..) |t, a_k, k| {
+                if (a_k.isZero()) continue;
+                const j = t.variable;
+                const v = &vars[j];
+
+                if (re.hi.finite and (min_inf_count == 0 or (min_inf_count == 1 and min_inf_term == k))) {
+                    const min_other: ?R = blk: {
+                        if (min_inf_count == 1) break :blk min_finite;
+                        const self_b = if (a_k.num > 0) var_lo[j] else var_hi[j];
+                        const self_prod = a_k.mul(self_b.q) catch {
+                            out.overflow_skips += 1;
+                            break :blk null;
+                        };
+                        break :blk min_finite.sub(self_prod) catch {
+                            out.overflow_skips += 1;
+                            break :blk null;
+                        };
+                    };
+                    if (min_other) |mo| {
+                        if (re.hi.q.sub(mo)) |numer| {
+                            if (numer.div(a_k)) |cand| {
+                                if (a_k.num > 0) {
+                                    if (var_lo[j].finite and rationalLess(cand, var_lo[j].q)) {
+                                        out.infeasible = true;
+                                        out.contradiction_kind = .constraint_upper;
+                                        out.contradiction_index = r_idx;
+                                        out.farkas_row_positive = true;
+                                        break :round_loop;
+                                    }
+                                    if (syncVarUpper(v, &var_hi[j], cand, stats)) |did| {
+                                        if (did) {
+                                            changed_in_round = true;
+                                            out.tightened_bounds += 1;
+                                            if (v.kind != .continuous) out.tightened_int += 1 else out.tightened_cont += 1;
+                                            if (var_lo[j].finite and rationalLess(var_hi[j].q, var_lo[j].q)) {
+                                                out.infeasible = true;
+                                                out.contradiction_kind = .variable_bound;
+                                                out.contradiction_index = j;
+                                                break :round_loop;
+                                            }
+                                            continue :row_loop;
+                                        }
+                                    } else |_| {
+                                        out.overflow_skips += 1;
+                                    }
+                                } else {
+                                    if (var_hi[j].finite and rationalLess(var_hi[j].q, cand)) {
+                                        out.infeasible = true;
+                                        out.contradiction_kind = .constraint_upper;
+                                        out.contradiction_index = r_idx;
+                                        out.farkas_row_positive = true;
+                                        break :round_loop;
+                                    }
+                                    if (syncVarLower(v, &var_lo[j], cand, stats)) |did| {
+                                        if (did) {
+                                            changed_in_round = true;
+                                            out.tightened_bounds += 1;
+                                            if (v.kind != .continuous) out.tightened_int += 1 else out.tightened_cont += 1;
+                                            if (var_hi[j].finite and rationalLess(var_hi[j].q, var_lo[j].q)) {
+                                                out.infeasible = true;
+                                                out.contradiction_kind = .variable_bound;
+                                                out.contradiction_index = j;
+                                                break :round_loop;
+                                            }
+                                            continue :row_loop;
+                                        }
+                                    } else |_| {
+                                        out.overflow_skips += 1;
+                                    }
+                                }
+                            } else |_| {
+                                out.overflow_skips += 1;
+                            }
+                        } else |_| {
+                            out.overflow_skips += 1;
+                        }
+                    }
+                }
+
+                if (re.lo.finite and (max_inf_count == 0 or (max_inf_count == 1 and max_inf_term == k))) {
+                    const max_other: ?R = blk: {
+                        if (max_inf_count == 1) break :blk max_finite;
+                        const self_b = if (a_k.num > 0) var_hi[j] else var_lo[j];
+                        const self_prod = a_k.mul(self_b.q) catch {
+                            out.overflow_skips += 1;
+                            break :blk null;
+                        };
+                        break :blk max_finite.sub(self_prod) catch {
+                            out.overflow_skips += 1;
+                            break :blk null;
+                        };
+                    };
+                    if (max_other) |mo| {
+                        if (re.lo.q.sub(mo)) |numer| {
+                            if (numer.div(a_k)) |cand| {
+                                if (a_k.num > 0) {
+                                    if (var_hi[j].finite and rationalLess(var_hi[j].q, cand)) {
+                                        out.infeasible = true;
+                                        out.contradiction_kind = .constraint_lower;
+                                        out.contradiction_index = r_idx;
+                                        out.farkas_row_positive = false;
+                                        break :round_loop;
+                                    }
+                                    if (syncVarLower(v, &var_lo[j], cand, stats)) |did| {
+                                        if (did) {
+                                            changed_in_round = true;
+                                            out.tightened_bounds += 1;
+                                            if (v.kind != .continuous) out.tightened_int += 1 else out.tightened_cont += 1;
+                                            if (var_hi[j].finite and rationalLess(var_hi[j].q, var_lo[j].q)) {
+                                                out.infeasible = true;
+                                                out.contradiction_kind = .variable_bound;
+                                                out.contradiction_index = j;
+                                                break :round_loop;
+                                            }
+                                            continue :row_loop;
+                                        }
+                                    } else |_| {
+                                        out.overflow_skips += 1;
+                                    }
+                                } else {
+                                    if (var_lo[j].finite and rationalLess(cand, var_lo[j].q)) {
+                                        out.infeasible = true;
+                                        out.contradiction_kind = .constraint_lower;
+                                        out.contradiction_index = r_idx;
+                                        out.farkas_row_positive = false;
+                                        break :round_loop;
+                                    }
+                                    if (syncVarUpper(v, &var_hi[j], cand, stats)) |did| {
+                                        if (did) {
+                                            changed_in_round = true;
+                                            out.tightened_bounds += 1;
+                                            if (v.kind != .continuous) out.tightened_int += 1 else out.tightened_cont += 1;
+                                            if (var_lo[j].finite and rationalLess(var_hi[j].q, var_lo[j].q)) {
+                                                out.infeasible = true;
+                                                out.contradiction_kind = .variable_bound;
+                                                out.contradiction_index = j;
+                                                break :round_loop;
+                                            }
+                                            continue :row_loop;
+                                        }
+                                    } else |_| {
+                                        out.overflow_skips += 1;
+                                    }
+                                }
+                            } else |_| {
+                                out.overflow_skips += 1;
+                            }
+                        } else |_| {
+                            out.overflow_skips += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        if (!changed_in_round) break :round_loop;
+    }
+    return out;
+}
+
+/// Run checked exact-rational FBBT (and opt-in 0–1 binary probing when
+/// `options.probe_binary = true`) on a linear `Model`, returning an owned
 /// `Result` containing the original `source` snapshot, `tightened` model,
-/// status, tightening counts, and (when `.infeasible` and representable in
-/// `i128`) an independently replayable `rational_dual.FarkasCertificate`.
+/// status, tightening/probing counts, and (when `.infeasible` and directly
+/// representable as a single-row/bound Farkas certificate in `i128`) an
+/// independently replayable `rational_dual.FarkasCertificate`.
 pub fn presolve(
     g: Allocator,
     m: *const model.Model,
@@ -391,6 +728,11 @@ pub fn presolve(
     var local_int_tightened: usize = 0;
     var local_cont_tightened: usize = 0;
     var local_overflow_skips: usize = 0;
+    var local_probed_vars: usize = 0;
+    var local_probe_fixings: usize = 0;
+    var local_probe_tightenings: usize = 0;
+    var local_probe_conflicts: usize = 0;
+    var local_stopped_budget: usize = 0;
     var rounds_done: usize = 0;
     var status: Status = .unchanged;
     var contradiction_kind: ContradictionKind = .none;
@@ -401,8 +743,6 @@ pub fn presolve(
     // 1. Initial domain tightening: binary intersection with [0, 1] and exact
     //    integer bound rounding, plus direct variable-bound contradiction check.
     for (work.variables.items, 0..) |*v, j| {
-        // Normalize -0.0 to +0.0 on bounds only if equal? Preserve exact float bits
-        // unless genuinely tightened!
         if (v.kind == .binary) {
             if (v.lower < 0) {
                 v.lower = 0;
@@ -444,7 +784,6 @@ pub fn presolve(
     if (status == .infeasible) {
         farkas_cert = try tryAttachBoundFarkas(g, &work, stats);
     } else {
-        // Direct constraint range contradiction L_r > U_r check (independent of i128 conversion).
         for (work.constraints.items, 0..) |row, r_idx| {
             if (std.math.isFinite(row.lower) and std.math.isFinite(row.upper) and row.lower > row.upper) {
                 status = .infeasible;
@@ -456,7 +795,6 @@ pub fn presolve(
         }
     }
 
-    // Initialize exact rational variable bounds where representable in checked i128.
     const var_ok = g.alloc(bool, nv) catch |err| {
         recordElapsed(stats, options, start);
         return err;
@@ -465,38 +803,16 @@ pub fn presolve(
     @memset(var_ok, false);
 
     if (status != .infeasible) {
-        for (work.variables.items, 0..) |v, j| {
-            const lo = ExtBound.fromLower(v.lower) catch {
-                local_overflow_skips += 1;
-                continue;
-            };
-            const hi = ExtBound.fromUpper(v.upper) catch {
-                local_overflow_skips += 1;
-                continue;
-            };
-            if (lo.finite) noteRational(stats, lo.q);
-            if (hi.finite) noteRational(stats, hi.q);
-            if (lo.finite and hi.finite and rationalLess(hi.q, lo.q)) {
-                status = .infeasible;
-                contradiction_kind = .variable_bound;
-                contradiction_index = j;
-                farkas_cert = try tryAttachBoundFarkas(g, &work, stats);
-                break;
-            }
-            var_lo[j] = lo;
-            var_hi[j] = hi;
-            var_ok[j] = true;
+        const init_res = initExactBounds(work.variables.items, var_lo, var_hi, var_ok, stats);
+        local_overflow_skips += init_res.skips;
+        if (init_res.infeasible) {
+            status = .infeasible;
+            contradiction_kind = .variable_bound;
+            contradiction_index = init_res.bad_idx;
+            farkas_cert = try tryAttachBoundFarkas(g, &work, stats);
         }
     }
 
-    // Pre-convert row bounds and term coefficients where representable; rows with
-    // unrepresentable dyadics (e.g. 1e-40 or 1e40) skip cleanly without corrupting bounds.
-    const RowExact = struct {
-        ok: bool = false,
-        lo: ExtBound = ExtBound.neg_inf,
-        hi: ExtBound = ExtBound.pos_inf,
-        coeffs: []R = &.{},
-    };
     const rows_exact = g.alloc(RowExact, nr) catch |err| {
         recordElapsed(stats, options, start);
         return err;
@@ -507,7 +823,8 @@ pub fn presolve(
     }
     @memset(rows_exact, .{});
 
-    if (status != .infeasible and options.max_rounds > 0) {
+    const need_rows = status != .infeasible and (options.max_rounds > 0 or (options.probe_binary and options.probe_rounds > 0));
+    if (need_rows) {
         for (work.constraints.items, 0..) |row, r_idx| {
             const r_lo = ExtBound.fromLower(row.lower) catch {
                 local_overflow_skips += 1;
@@ -545,278 +862,235 @@ pub fn presolve(
     }
 
     // 2. Bounded iterative exact-rational FBBT loop.
-    if (status != .infeasible) {
-        round_loop: for (0..options.max_rounds) |_| {
-            if (options.max_time_ns) |budget_ns| {
-                if (options.clock != null and elapsed(options, start) >= budget_ns) {
-                    if (stats) |s| s.stopped_budget += 1;
-                    break :round_loop;
-                }
-            }
-            rounds_done += 1;
-            var changed_in_round = false;
+    if (status != .infeasible and options.max_rounds > 0) {
+        const fbbt = runFbbtRounds(
+            work.variables.items,
+            work.constraints.items,
+            rows_exact,
+            var_lo,
+            var_hi,
+            var_ok,
+            options.max_rounds,
+            options,
+            start,
+            stats,
+        );
+        rounds_done += fbbt.rounds_done;
+        local_tightened += fbbt.tightened_bounds;
+        local_int_tightened += fbbt.tightened_int;
+        local_cont_tightened += fbbt.tightened_cont;
+        local_overflow_skips += fbbt.overflow_skips;
+        if (fbbt.stopped_budget) local_stopped_budget += 1;
+        if (fbbt.infeasible) {
+            status = .infeasible;
+            contradiction_kind = fbbt.contradiction_kind;
+            contradiction_index = fbbt.contradiction_index;
+            farkas_cert = switch (fbbt.contradiction_kind) {
+                .variable_bound => try tryAttachBoundFarkas(g, &work, stats),
+                .constraint_upper, .constraint_lower => try tryAttachRowFarkas(g, &work, fbbt.contradiction_index, fbbt.farkas_row_positive, stats),
+                else => null,
+            };
+        }
+    }
 
-            row_loop: for (work.constraints.items, rows_exact, 0..) |row, re, r_idx| {
-                if (!re.ok) continue;
+    // 3. Opt-in deterministic 0–1 binary probing / conflict deduction.
+    if (status != .infeasible and options.probe_binary and options.max_probe_vars > 0 and options.probe_rounds > 0 and options.max_probe_passes > 0 and nv > 0) {
+        const vars0 = g.alloc(model.Variable, nv) catch |err| {
+            recordElapsed(stats, options, start);
+            return err;
+        };
+        defer g.free(vars0);
+        const vars1 = g.alloc(model.Variable, nv) catch |err| {
+            recordElapsed(stats, options, start);
+            return err;
+        };
+        defer g.free(vars1);
+        const lo0 = g.alloc(ExtBound, nv) catch |err| {
+            recordElapsed(stats, options, start);
+            return err;
+        };
+        defer g.free(lo0);
+        const hi0 = g.alloc(ExtBound, nv) catch |err| {
+            recordElapsed(stats, options, start);
+            return err;
+        };
+        defer g.free(hi0);
+        const lo1 = g.alloc(ExtBound, nv) catch |err| {
+            recordElapsed(stats, options, start);
+            return err;
+        };
+        defer g.free(lo1);
+        const hi1 = g.alloc(ExtBound, nv) catch |err| {
+            recordElapsed(stats, options, start);
+            return err;
+        };
+        defer g.free(hi1);
 
-                // Handle empty (0-term) rows explicitly in exact rationals.
-                if (row.terms.len == 0) {
-                    if (re.hi.finite and re.hi.q.num < 0) {
-                        status = .infeasible;
-                        contradiction_kind = .constraint_upper;
-                        contradiction_index = r_idx;
-                        farkas_cert = try tryAttachRowFarkas(g, &work, r_idx, true, stats);
-                        break :round_loop;
-                    }
-                    if (re.lo.finite and re.lo.q.num > 0) {
-                        status = .infeasible;
-                        contradiction_kind = .constraint_lower;
-                        contradiction_index = r_idx;
-                        farkas_cert = try tryAttachRowFarkas(g, &work, r_idx, false, stats);
-                        break :round_loop;
-                    }
-                    continue;
-                }
+        pass_loop: for (0..options.max_probe_passes) |_| {
+            var pass_changed = false;
+            var probed_in_pass: usize = 0;
 
-                // Accumulate row activity min_act (with inf_min count) and max_act (with inf_max count)
-                // using O(nnz) prefix/total accumulation when no overflow occurs, or exact per-term
-                // fallback if intermediate subtraction would need a single missing infinite term.
-                var min_finite = R.zero;
-                var min_inf_count: usize = 0;
-                var min_inf_term: usize = 0;
-
-                var max_finite = R.zero;
-                var max_inf_count: usize = 0;
-                var max_inf_term: usize = 0;
-
-                for (row.terms, re.coeffs, 0..) |t, a_k, k| {
-                    if (a_k.isZero()) continue;
-                    const j = t.variable;
-                    if (!var_ok[j]) continue :row_loop;
-
-                    // Term minimum contribution: a_k > 0 uses var_lo[j], a_k < 0 uses var_hi[j].
-                    const min_b = if (a_k.num > 0) var_lo[j] else var_hi[j];
-                    if (min_b.finite) {
-                        const prod = a_k.mul(min_b.q) catch {
-                            local_overflow_skips += 1;
-                            continue :row_loop;
-                        };
-                        min_finite = min_finite.add(prod) catch {
-                            local_overflow_skips += 1;
-                            continue :row_loop;
-                        };
-                    } else {
-                        min_inf_count += 1;
-                        min_inf_term = k;
-                    }
-
-                    // Term maximum contribution: a_k > 0 uses var_hi[j], a_k < 0 uses var_lo[j].
-                    const max_b = if (a_k.num > 0) var_hi[j] else var_lo[j];
-                    if (max_b.finite) {
-                        const prod = a_k.mul(max_b.q) catch {
-                            local_overflow_skips += 1;
-                            continue :row_loop;
-                        };
-                        max_finite = max_finite.add(prod) catch {
-                            local_overflow_skips += 1;
-                            continue :row_loop;
-                        };
-                    } else {
-                        max_inf_count += 1;
-                        max_inf_term = k;
+            for (0..nv) |j| {
+                if (probed_in_pass >= options.max_probe_vars) break;
+                if (options.max_time_ns) |budget_ns| {
+                    if (options.clock != null and elapsed(options, start) >= budget_ns) {
+                        local_stopped_budget += 1;
+                        break :pass_loop;
                     }
                 }
-                noteRational(stats, min_finite);
-                noteRational(stats, max_finite);
+                const vj = work.variables.items[j];
+                if (!var_ok[j] or vj.kind != .binary or vj.lower != 0 or vj.upper != 1) continue;
 
-                // Check whole-row exact infeasibility:
-                // 1) min_act > row.upper (when min_inf_count == 0 and re.hi.finite)
-                if (min_inf_count == 0 and re.hi.finite and rationalLess(re.hi.q, min_finite)) {
+                probed_in_pass += 1;
+                local_probed_vars += 1;
+
+                // Branch x_j = 0
+                @memcpy(vars0, work.variables.items);
+                @memcpy(lo0, var_lo);
+                @memcpy(hi0, var_hi);
+                vars0[j].lower = 0;
+                vars0[j].upper = 0;
+                lo0[j] = .{ .finite = true, .q = R.zero };
+                hi0[j] = .{ .finite = true, .q = R.zero };
+                const res0 = runFbbtRounds(vars0, work.constraints.items, rows_exact, lo0, hi0, var_ok, options.probe_rounds, options, start, stats);
+                rounds_done += res0.rounds_done;
+                local_overflow_skips += res0.overflow_skips;
+                if (res0.stopped_budget) {
+                    local_stopped_budget += 1;
+                    break :pass_loop;
+                }
+
+                // Branch x_j = 1
+                @memcpy(vars1, work.variables.items);
+                @memcpy(lo1, var_lo);
+                @memcpy(hi1, var_hi);
+                vars1[j].lower = 1;
+                vars1[j].upper = 1;
+                lo1[j] = .{ .finite = true, .q = R.one };
+                hi1[j] = .{ .finite = true, .q = R.one };
+                const res1 = runFbbtRounds(vars1, work.constraints.items, rows_exact, lo1, hi1, var_ok, options.probe_rounds, options, start, stats);
+                rounds_done += res1.rounds_done;
+                local_overflow_skips += res1.overflow_skips;
+                if (res1.stopped_budget) {
+                    local_stopped_budget += 1;
+                    break :pass_loop;
+                }
+
+                var var_changed = false;
+                if (res0.infeasible and res1.infeasible) {
+                    // Both binary assignments x_j = 0 and x_j = 1 contradict!
                     status = .infeasible;
-                    contradiction_kind = .constraint_upper;
-                    contradiction_index = r_idx;
-                    farkas_cert = try tryAttachRowFarkas(g, &work, r_idx, true, stats);
-                    break :round_loop;
-                }
-                // 2) max_act < row.lower (when max_inf_count == 0 and re.lo.finite)
-                if (max_inf_count == 0 and re.lo.finite and rationalLess(max_finite, re.lo.q)) {
-                    status = .infeasible;
-                    contradiction_kind = .constraint_lower;
-                    contradiction_index = r_idx;
-                    farkas_cert = try tryAttachRowFarkas(g, &work, r_idx, false, stats);
-                    break :round_loop;
-                }
-
-                // Propagate tightened bounds to each term k in row.
-                for (row.terms, re.coeffs, 0..) |t, a_k, k| {
-                    if (a_k.isZero()) continue;
-                    const j = t.variable;
-                    const v = &work.variables.items[j];
-
-                    // Upper-bound constraint (a_k * x_j + rest <= U_r):
-                    // Residual min_other is finite iff min_inf_count == 0 or (min_inf_count == 1 and min_inf_term == k).
-                    if (re.hi.finite and (min_inf_count == 0 or (min_inf_count == 1 and min_inf_term == k))) {
-                        const min_other: ?R = blk: {
-                            if (min_inf_count == 1) break :blk min_finite;
-                            const self_b = if (a_k.num > 0) var_lo[j] else var_hi[j];
-                            const self_prod = a_k.mul(self_b.q) catch {
-                                local_overflow_skips += 1;
-                                break :blk null;
-                            };
-                            break :blk min_finite.sub(self_prod) catch {
-                                local_overflow_skips += 1;
-                                break :blk null;
-                            };
-                        };
-                        if (min_other) |mo| {
-                            if (re.hi.q.sub(mo)) |numer| {
-                                if (numer.div(a_k)) |cand| {
-                                    if (a_k.num > 0) {
-                                        // x_j <= cand: first check exact contradiction against current var_lo[j]!
-                                        if (var_lo[j].finite and rationalLess(cand, var_lo[j].q)) {
-                                            status = .infeasible;
-                                            contradiction_kind = .constraint_upper;
-                                            contradiction_index = r_idx;
-                                            farkas_cert = try tryAttachRowFarkas(g, &work, r_idx, true, stats);
-                                            break :round_loop;
-                                        }
-                                        if (syncVarUpper(v, &var_hi[j], cand, stats)) |did| {
-                                            if (did) {
-                                                changed_in_round = true;
-                                                local_tightened += 1;
-                                                if (v.kind != .continuous) local_int_tightened += 1 else local_cont_tightened += 1;
-                                                if (var_lo[j].finite and rationalLess(var_hi[j].q, var_lo[j].q)) {
-                                                    status = .infeasible;
-                                                    contradiction_kind = .variable_bound;
-                                                    contradiction_index = j;
-                                                    farkas_cert = try tryAttachBoundFarkas(g, &work, stats);
-                                                    break :round_loop;
-                                                }
-                                                // Keep running min/max totals synchronized with updated var_hi[j]!
-                                                continue :row_loop;
-                                            }
-                                        } else |_| {
-                                            local_overflow_skips += 1;
-                                        }
-                                    } else {
-                                        // a_k < 0 => x_j >= cand: check exact contradiction against current var_hi[j]!
-                                        if (var_hi[j].finite and rationalLess(var_hi[j].q, cand)) {
-                                            status = .infeasible;
-                                            contradiction_kind = .constraint_upper;
-                                            contradiction_index = r_idx;
-                                            farkas_cert = try tryAttachRowFarkas(g, &work, r_idx, true, stats);
-                                            break :round_loop;
-                                        }
-                                        if (syncVarLower(v, &var_lo[j], cand, stats)) |did| {
-                                            if (did) {
-                                                changed_in_round = true;
-                                                local_tightened += 1;
-                                                if (v.kind != .continuous) local_int_tightened += 1 else local_cont_tightened += 1;
-                                                if (var_hi[j].finite and rationalLess(var_hi[j].q, var_lo[j].q)) {
-                                                    status = .infeasible;
-                                                    contradiction_kind = .variable_bound;
-                                                    contradiction_index = j;
-                                                    farkas_cert = try tryAttachBoundFarkas(g, &work, stats);
-                                                    break :round_loop;
-                                                }
-                                                continue :row_loop;
-                                            }
-                                        } else |_| {
-                                            local_overflow_skips += 1;
-                                        }
-                                    }
-                                } else |_| {
-                                    local_overflow_skips += 1;
-                                }
-                            } else |_| {
-                                local_overflow_skips += 1;
-                            }
+                    contradiction_kind = .binary_probe_conflict;
+                    contradiction_index = j;
+                    local_probe_conflicts += 1;
+                    break :pass_loop;
+                } else if (res0.infeasible) {
+                    // x_j = 0 is infeasible => every feasible point satisfies x_j = 1 AND all bounds deduced on branch 1!
+                    local_probe_fixings += 1;
+                    var_changed = true;
+                    pass_changed = true;
+                    for (work.variables.items, vars1, var_lo, var_hi, lo1, hi1, 0..) |*wv, b1v, *wlo, *whi, blo1, bhi1, k| {
+                        if (b1v.lower > wv.lower) {
+                            wv.lower = b1v.lower;
+                            wlo.* = blo1;
+                            local_tightened += 1;
+                            if (wv.kind != .continuous) local_int_tightened += 1 else local_cont_tightened += 1;
+                            if (k != j) local_probe_tightenings += 1;
+                        }
+                        if (b1v.upper < wv.upper) {
+                            wv.upper = b1v.upper;
+                            whi.* = bhi1;
+                            local_tightened += 1;
+                            if (wv.kind != .continuous) local_int_tightened += 1 else local_cont_tightened += 1;
+                            if (k != j) local_probe_tightenings += 1;
                         }
                     }
-
-                    // Lower-bound constraint (a_k * x_j + rest >= L_r):
-                    // Residual max_other is finite iff max_inf_count == 0 or (max_inf_count == 1 and max_inf_term == k).
-                    if (re.lo.finite and (max_inf_count == 0 or (max_inf_count == 1 and max_inf_term == k))) {
-                        const max_other: ?R = blk: {
-                            if (max_inf_count == 1) break :blk max_finite;
-                            const self_b = if (a_k.num > 0) var_hi[j] else var_lo[j];
-                            const self_prod = a_k.mul(self_b.q) catch {
-                                local_overflow_skips += 1;
-                                break :blk null;
-                            };
-                            break :blk max_finite.sub(self_prod) catch {
-                                local_overflow_skips += 1;
-                                break :blk null;
-                            };
-                        };
-                        if (max_other) |mo| {
-                            if (re.lo.q.sub(mo)) |numer| {
-                                if (numer.div(a_k)) |cand| {
-                                    if (a_k.num > 0) {
-                                        // x_j >= cand
-                                        if (var_hi[j].finite and rationalLess(var_hi[j].q, cand)) {
-                                            status = .infeasible;
-                                            contradiction_kind = .constraint_lower;
-                                            contradiction_index = r_idx;
-                                            farkas_cert = try tryAttachRowFarkas(g, &work, r_idx, false, stats);
-                                            break :round_loop;
-                                        }
-                                        if (syncVarLower(v, &var_lo[j], cand, stats)) |did| {
-                                            if (did) {
-                                                changed_in_round = true;
-                                                local_tightened += 1;
-                                                if (v.kind != .continuous) local_int_tightened += 1 else local_cont_tightened += 1;
-                                                if (var_hi[j].finite and rationalLess(var_hi[j].q, var_lo[j].q)) {
-                                                    status = .infeasible;
-                                                    contradiction_kind = .variable_bound;
-                                                    contradiction_index = j;
-                                                    farkas_cert = try tryAttachBoundFarkas(g, &work, stats);
-                                                    break :round_loop;
-                                                }
-                                                continue :row_loop;
-                                            }
-                                        } else |_| {
-                                            local_overflow_skips += 1;
-                                        }
-                                    } else {
-                                        // a_k < 0 => x_j <= cand
-                                        if (var_lo[j].finite and rationalLess(cand, var_lo[j].q)) {
-                                            status = .infeasible;
-                                            contradiction_kind = .constraint_lower;
-                                            contradiction_index = r_idx;
-                                            farkas_cert = try tryAttachRowFarkas(g, &work, r_idx, false, stats);
-                                            break :round_loop;
-                                        }
-                                        if (syncVarUpper(v, &var_hi[j], cand, stats)) |did| {
-                                            if (did) {
-                                                changed_in_round = true;
-                                                local_tightened += 1;
-                                                if (v.kind != .continuous) local_int_tightened += 1 else local_cont_tightened += 1;
-                                                if (var_lo[j].finite and rationalLess(var_hi[j].q, var_lo[j].q)) {
-                                                    status = .infeasible;
-                                                    contradiction_kind = .variable_bound;
-                                                    contradiction_index = j;
-                                                    farkas_cert = try tryAttachBoundFarkas(g, &work, stats);
-                                                    break :round_loop;
-                                                }
-                                                continue :row_loop;
-                                            }
-                                        } else |_| {
-                                            local_overflow_skips += 1;
-                                        }
-                                    }
-                                } else |_| {
-                                    local_overflow_skips += 1;
-                                }
-                            } else |_| {
-                                local_overflow_skips += 1;
-                            }
+                } else if (res1.infeasible) {
+                    // x_j = 1 is infeasible => every feasible point satisfies x_j = 0 AND all bounds deduced on branch 0!
+                    local_probe_fixings += 1;
+                    var_changed = true;
+                    pass_changed = true;
+                    for (work.variables.items, vars0, var_lo, var_hi, lo0, hi0, 0..) |*wv, b0v, *wlo, *whi, blo0, bhi0, k| {
+                        if (b0v.lower > wv.lower) {
+                            wv.lower = b0v.lower;
+                            wlo.* = blo0;
+                            local_tightened += 1;
+                            if (wv.kind != .continuous) local_int_tightened += 1 else local_cont_tightened += 1;
+                            if (k != j) local_probe_tightenings += 1;
                         }
+                        if (b0v.upper < wv.upper) {
+                            wv.upper = b0v.upper;
+                            whi.* = bhi0;
+                            local_tightened += 1;
+                            if (wv.kind != .continuous) local_int_tightened += 1 else local_cont_tightened += 1;
+                            if (k != j) local_probe_tightenings += 1;
+                        }
+                    }
+                } else {
+                    // Both branches feasible: every feasible binary point has x_j in {0, 1}, so
+                    // x_k >= min(lo0[k], lo1[k]) and x_k <= max(hi0[k], hi1[k]) is 100% sound!
+                    for (work.variables.items, vars0, vars1, var_lo, var_hi, lo0, hi0, lo1, hi1) |*wv, b0v, b1v, *wlo, *whi, blo0, bhi0, blo1, bhi1| {
+                        const union_lo = @min(b0v.lower, b1v.lower);
+                        if (union_lo > wv.lower) {
+                            wv.lower = union_lo;
+                            wlo.* = if (b0v.lower <= b1v.lower) blo0 else blo1;
+                            var_changed = true;
+                            pass_changed = true;
+                            local_tightened += 1;
+                            local_probe_tightenings += 1;
+                            if (wv.kind != .continuous) local_int_tightened += 1 else local_cont_tightened += 1;
+                        }
+                        const union_hi = @max(b0v.upper, b1v.upper);
+                        if (union_hi < wv.upper) {
+                            wv.upper = union_hi;
+                            whi.* = if (b0v.upper >= b1v.upper) bhi0 else bhi1;
+                            var_changed = true;
+                            pass_changed = true;
+                            local_tightened += 1;
+                            local_probe_tightenings += 1;
+                            if (wv.kind != .continuous) local_int_tightened += 1 else local_cont_tightened += 1;
+                        }
+                    }
+                }
+
+                // If a fixing or bound intersection occurred for this variable, run a global FBBT cascade immediately!
+                if (var_changed and options.max_rounds > 0) {
+                    const cascade = runFbbtRounds(
+                        work.variables.items,
+                        work.constraints.items,
+                        rows_exact,
+                        var_lo,
+                        var_hi,
+                        var_ok,
+                        options.max_rounds,
+                        options,
+                        start,
+                        stats,
+                    );
+                    rounds_done += cascade.rounds_done;
+                    local_tightened += cascade.tightened_bounds;
+                    local_int_tightened += cascade.tightened_int;
+                    local_cont_tightened += cascade.tightened_cont;
+                    local_overflow_skips += cascade.overflow_skips;
+                    if (cascade.stopped_budget) {
+                        local_stopped_budget += 1;
+                        break :pass_loop;
+                    }
+                    if (cascade.infeasible) {
+                        status = .infeasible;
+                        contradiction_kind = cascade.contradiction_kind;
+                        contradiction_index = cascade.contradiction_index;
+                        farkas_cert = switch (cascade.contradiction_kind) {
+                            .variable_bound => try tryAttachBoundFarkas(g, &work, stats),
+                            .constraint_upper, .constraint_lower => try tryAttachRowFarkas(g, &work, cascade.contradiction_index, cascade.farkas_row_positive, stats),
+                            else => null,
+                        };
+                        break :pass_loop;
                     }
                 }
             }
 
-            if (!changed_in_round) break :round_loop;
+            if (!pass_changed) break :pass_loop;
         }
     }
 
@@ -846,6 +1120,9 @@ pub fn presolve(
         .rounds = rounds_done,
         .tightened_bounds = local_tightened,
         .fixed_variables = fixed_count,
+        .probed_variables = local_probed_vars,
+        .probe_fixings = local_probe_fixings,
+        .probe_bound_tightenings = local_probe_tightenings,
         .overflow_skips = local_overflow_skips,
         .contradiction_kind = contradiction_kind,
         .contradiction_index = contradiction_index,
@@ -868,7 +1145,12 @@ pub fn presolve(
         s.tightened_integer +|= local_int_tightened;
         s.tightened_continuous +|= local_cont_tightened;
         s.fixed_variables +|= fixed_count;
+        s.probed_variables +|= local_probed_vars;
+        s.probe_fixings +|= local_probe_fixings;
+        s.probe_bound_tightenings +|= local_probe_tightenings;
+        s.probe_conflicts +|= local_probe_conflicts;
         s.overflow_skips +|= local_overflow_skips;
+        s.stopped_budget +|= local_stopped_budget;
         if (status == .infeasible) s.infeasible_detected += 1;
     }
     return result;

@@ -6,6 +6,7 @@ const model = @import("model.zig");
 const simplex = @import("simplex.zig");
 const cert = @import("certificate.zig");
 const cut_math = @import("milp_cuts.zig");
+const exact_cover = @import("exact_cover.zig");
 const exact_gmi = @import("exact_gmi.zig");
 const rational_dual = @import("rational_dual.zig");
 const rational_presolve = @import("rational_presolve.zig");
@@ -23,7 +24,11 @@ pub const Options = struct {
     cut_rounds: usize = 2,
     pump_iterations: usize = 4,
     exact_presolve: bool = false,
+    exact_probe: bool = false,
     exact_presolve_options: rational_presolve.Options = .{},
+    exact_cover: bool = false,
+    exact_cover_max_rounds: usize = 2,
+    exact_cover_options: exact_cover.Options = .{},
     exact_gmi: bool = false,
     exact_gmi_max_rounds: usize = 1,
     exact_gmi_node_max_depth: usize = 0,
@@ -42,6 +47,7 @@ pub const Solution = struct {
     nodes: usize,
     cuts: usize,
     exact_presolve_stats: rational_presolve.Stats = .{},
+    exact_cover_stats: exact_cover.Stats = .{},
     exact_gmi_stats: exact_gmi.Stats = .{},
     exact_dual_stats: rational_dual.Stats = .{},
     pub fn deinit(s: *Solution) void {
@@ -194,6 +200,15 @@ fn gmiClockNow(o: exact_gmi.Options) i128 {
 }
 fn gmiElapsed(o: exact_gmi.Options, start: i128) u64 {
     const subtraction = @subWithOverflow(gmiClockNow(o), start);
+    if (subtraction[1] != 0) return 0;
+    const d = subtraction[0];
+    return if (d > 0) @intCast(@min(d, std.math.maxInt(u64))) else 0;
+}
+fn coverClockNow(o: exact_cover.Options) i128 {
+    return if (o.clock) |c| c.now(c.context) else 0;
+}
+fn coverElapsed(o: exact_cover.Options, start: i128) u64 {
+    const subtraction = @subWithOverflow(coverClockNow(o), start);
     if (subtraction[1] != 0) return 0;
     const d = subtraction[0];
     return if (d > 0) @intCast(@min(d, std.math.maxInt(u64))) else 0;
@@ -410,6 +425,7 @@ pub fn solve(original: *const model.Model, o: Options) !Solution {
     @memset(x, 0);
     var cuts: usize = 0;
     var presolve_stats = rational_presolve.Stats{};
+    var cover_stats = exact_cover.Stats{};
     var exact_stats = exact_gmi.Stats{};
     var dual_stats = rational_dual.Stats{};
     const gmi_start = if (o.exact_gmi) gmiClockNow(o.exact_gmi_options) else 0;
@@ -417,8 +433,10 @@ pub fn solve(original: *const model.Model, o: Options) !Solution {
     {
         var root = try original.clone(g);
         errdefer root.deinit();
-        if (o.exact_presolve) {
-            var pres = try rational_presolve.presolve(g, original, o.exact_presolve_options, &presolve_stats);
+        if (o.exact_presolve or o.exact_probe) {
+            var popts = o.exact_presolve_options;
+            if (o.exact_probe) popts.probe_binary = true;
+            var pres = try rational_presolve.presolve(g, original, popts, &presolve_stats);
             defer pres.deinit();
             if (pres.status == .infeasible) {
                 if (o.exact_dual_bound and pres.farkas != null) {
@@ -436,6 +454,7 @@ pub fn solve(original: *const model.Model, o: Options) !Solution {
                     .nodes = 0,
                     .cuts = 0,
                     .exact_presolve_stats = presolve_stats,
+                    .exact_cover_stats = cover_stats,
                     .exact_gmi_stats = exact_stats,
                     .exact_dual_stats = dual_stats,
                 };
@@ -467,6 +486,35 @@ pub fn solve(original: *const model.Model, o: Options) !Solution {
             relax.deinit();
             relax = fresh;
         };
+        if (o.exact_cover and o.exact_cover_max_rounds > 0) {
+            const cov_start = coverClockNow(o.exact_cover_options);
+            for (0..o.exact_cover_max_rounds) |round| {
+                if (relax.status != .optimal or isIntegral(&root, &relax)) break;
+                if (round > 0 and round >= o.max_nodes) {
+                    cover_stats.stopped_budget += 1;
+                    break;
+                }
+                if (o.exact_cover_options.max_time_ns) |budget_ns| {
+                    if (o.exact_cover_options.clock != null and coverElapsed(o.exact_cover_options, cov_start) >= budget_ns) {
+                        cover_stats.stopped_budget += 1;
+                        break;
+                    }
+                }
+                const remaining = o.exact_cover_options.max_total_cuts -| cover_stats.admitted;
+                const limit = @min(o.exact_cover_options.max_cuts_per_round, remaining);
+                if (limit == 0) {
+                    cover_stats.stopped_budget += 1;
+                    break;
+                }
+                cover_stats.rounds += 1;
+                const added = try exact_cover.separate(&root, &relax, limit, o.exact_cover_options, &cover_stats);
+                if (added == 0) break;
+                cuts += added;
+                const fresh = try solveRelaxation(&root, lp_options, null);
+                relax.deinit();
+                relax = fresh;
+            }
+        }
         if (o.exact_gmi and o.exact_gmi_max_rounds > 0) {
             for (0..o.exact_gmi_max_rounds) |round| {
                 if (relax.status != .optimal or isIntegral(&root, &relax)) break;
@@ -534,6 +582,7 @@ pub fn solve(original: *const model.Model, o: Options) !Solution {
     };
     var result = try search(original, o, g, &queue, x, &incumbent, &bound, &nodes, &serial, &bstate, &cuts, &exact_stats, &dual_stats);
     result.exact_presolve_stats = presolve_stats;
+    result.exact_cover_stats = cover_stats;
     result.exact_gmi_stats = exact_stats;
     result.exact_dual_stats = dual_stats;
     return result;
@@ -878,7 +927,7 @@ fn search(original: *const model.Model, o: Options, g: Allocator, queue: *std.Ar
                 var recorded = repaired.status == .optimal and record(original, repaired.x, o.tolerance, x, incumbent);
                 // Keep exact-disabled behavior byte-for-byte unchanged. This is
                 // an opt-in incumbent heuristic, not a weaker numerical gate.
-                if (!recorded and o.exact_gmi and repaired.status == .optimal)
+                if (!recorded and (o.exact_gmi or o.exact_presolve or o.exact_probe or o.exact_cover) and repaired.status == .optimal)
                     recorded = try recordContinuousNeighbors(original, repaired.x, x, incumbent);
                 if (!recorded and o.exact_dual_bound and allIntegersFixed(&node.m, rounded)) {
                     if (repaired.status == .infeasible) {
@@ -972,45 +1021,53 @@ fn search(original: *const model.Model, o: Options, g: Allocator, queue: *std.Ar
                 _ = bstate.observePair(chosen.?, node.lp.x[chosen.?], parent_obj, &pair);
             },
             .reliability => {
-                var bestscore = bstate.observePair(chosen.?, node.lp.x[chosen.?], parent_obj, &pair);
                 const chosen_initial = chosen.?;
-                if (@min(bstate.down_obs[chosen_initial], bstate.up_obs[chosen_initial]) < o.reliability and o.strong_candidates > 0) {
-                    var probes: usize = 1; // `chosen_initial` is already evaluated in `pair`.
-                    const avg_d = bstate.avgDown();
-                    const avg_u = bstate.avgUp();
-                    // Select up to `o.strong_candidates - 1` additional unreliable fractional variables
-                    // ordered deterministically by descending pseudocost product score (ties by lowest index).
-                    const tried = try g.alloc(bool, node.lp.x.len);
-                    defer g.free(tried);
-                    @memset(tried, false);
-                    tried[chosen_initial] = true;
-                    while (probes < o.strong_candidates) {
-                        if (nodes.* >= o.max_nodes or o.max_nodes - nodes.* < 2) break;
-                        var next_j: ?usize = null;
-                        var next_est: f64 = -1;
-                        for (node.lp.x, node.m.variables.items, 0..) |v, b, j| {
-                            if (tried[j] or b.kind == .continuous or v == @round(v) or @floor(v) < b.lower or @ceil(v) > b.upper) continue;
-                            if (@min(bstate.down_obs[j], bstate.up_obs[j]) >= o.reliability) continue;
-                            const est = bstate.candidateScore(j, v, avg_d, avg_u);
-                            if (est > next_est) {
-                                next_est = est;
-                                next_j = j;
+                const chosen_was_unreliable = @min(bstate.down_obs[chosen_initial], bstate.up_obs[chosen_initial]) < o.reliability;
+                const avg_d_pre = bstate.avgDown();
+                const avg_u_pre = bstate.avgUp();
+                const initial_actual_score = bstate.observePair(chosen_initial, node.lp.x[chosen_initial], parent_obj, &pair);
+                // Compare strong-branching probes on an apples-to-apples pseudocost product scale:
+                // if `chosen_initial` was already reliable (`min_obs >= o.reliability`), compare any
+                // newly probed unreliable candidates against `chosen_initial`'s actual child gain product
+                // as well so `pair` always retains the strongest evaluated split.
+                var bestscore = initial_actual_score;
+                if (o.reliability > 0 and o.strong_candidates > 0) {
+                    var probes: usize = if (chosen_was_unreliable) 1 else 0;
+                    if (probes < o.strong_candidates) {
+                        const tried = try g.alloc(bool, node.lp.x.len);
+                        defer g.free(tried);
+                        @memset(tried, false);
+                        tried[chosen_initial] = true;
+                        while (probes < o.strong_candidates) {
+                            if (nodes.* >= o.max_nodes or o.max_nodes - nodes.* < 2) break;
+                            var next_j: ?usize = null;
+                            var next_est: f64 = -1;
+                            for (node.lp.x, node.m.variables.items, 0..) |v, b, j| {
+                                if (tried[j] or b.kind == .continuous or v == @round(v) or @floor(v) < b.lower or @ceil(v) > b.upper) continue;
+                                // Pre-observation check: probe any candidate whose directional observation
+                                // count before probing at this node is `< o.reliability`.
+                                if (@min(bstate.down_obs[j], bstate.up_obs[j]) >= o.reliability) continue;
+                                const est = bstate.candidateScore(j, v, avg_d_pre, avg_u_pre);
+                                if (est > next_est) {
+                                    next_est = est;
+                                    next_j = j;
+                                }
                             }
-                        }
-                        const j = next_j orelse break;
-                        tried[j] = true;
-                        probes += 1;
-                        var trial = try children(&node, j, o, serial.*, dual_stats);
-                        nodes.* += 2;
-                        serial.* += 2;
-                        const prod_score = bstate.observePair(j, node.lp.x[j], parent_obj, &trial);
-                        if (prod_score > bestscore) {
-                            bestscore = prod_score;
-                            for (&pair) |*n| n.deinit();
-                            pair = trial;
-                            chosen = j;
-                        } else {
-                            for (&trial) |*n| n.deinit();
+                            const j = next_j orelse break;
+                            tried[j] = true;
+                            probes += 1;
+                            var trial = try children(&node, j, o, serial.*, dual_stats);
+                            nodes.* += 2;
+                            serial.* += 2;
+                            const prod_score = bstate.observePair(j, node.lp.x[j], parent_obj, &trial);
+                            if (prod_score > bestscore) {
+                                bestscore = prod_score;
+                                for (&pair) |*n| n.deinit();
+                                pair = trial;
+                                chosen = j;
+                            } else {
+                                for (&trial) |*n| n.deinit();
+                            }
                         }
                     }
                 }

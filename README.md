@@ -1,4 +1,4 @@
-# extremum 0.1.5
+# extremum 0.1.6
 
 **MILP safety erratum:** do not rely on v0.1.0 (`6fa047f`) MILP results.
 Independent adversarial review found an invalid cover cut from rounded sums,
@@ -255,6 +255,55 @@ pruning (`Sched4 nodeGMI(d=2)`: `22.809 -> 60.228 ms`). See
 [`docs/rational_presolve.md`](docs/rational_presolve.md) and
 [`bench/V015_VERIFICATION.md`](bench/V015_VERIFICATION.md).
 
+## Checked exact-rational 0–1 knapsack cover cuts & 0–1 binary probing (v0.1.6)
+
+`extremum.exact_cover` replaces the retired v0.1.0 floating-point cover heuristic
+with provably sound checked `i128` / `i256` exact-rational 0–1 knapsack cover cuts
+and sequential cover lifting (`CoverProof.verify`), while `extremum.rational_presolve`
+adds opt-in exact-rational 0–1 binary probing (`probe_binary = false` /
+`milp.Options.exact_probe = false`). All new v0.1.6 flags default to `false`
+(**100% bit-for-bit identical** default mode vs published v0.1.5 `fc205e56`):
+
+- `exact_cover: bool = false` (`exact_cover_max_rounds: usize = 2`): converts
+  bounded linear `<=` and `>=` rows (complementing negative-coefficient binaries
+  `y_i = 1 - x_j` and relaxing bounded non-binary variables in exact `Rational`)
+  into exact 0–1 knapsacks, separates minimal covers (`sum_{i in C} w_i > c` in
+  `i256`), optionally lifts non-cover variables sequentially via exact 0–1
+  knapsack optimization, and verifies every stored binary64 cut via
+  `CoverProof.verify` before atomic batch admission.
+- `exact_probe: bool = false` (`rational_presolve.Options.probe_binary: bool = false`):
+  tentatively fixes binary variables to `0` and `1` and runs bounded exact-rational
+  FBBT — fixing `x_j` on one-sided contradictions, certifying `.infeasible` when
+  both branches contradict, and intersecting tightened bounds across both branches
+  (`[min(lo_0, lo_1), max(hi_0, hi_1)]` with inward integer / outward continuous
+  rounding so **zero** feasible points are ever excluded).
+- v0.1.6 also widens `recordContinuousNeighbors` to cover `exact_presolve`,
+  `exact_probe`, and `exact_cover` even when `exact_gmi = false`, and updates
+  `.reliability` branching to check **pre-observation** `< options.reliability`
+  (so `reliability = 1` probes unobserved candidates cleanly while preserving
+  `1T == 4T` determinism).
+
+```sh
+$ZIG build example-exact-cover -Doptimize=ReleaseSafe
+$ZIG build bench-v016 -Doptimize=ReleaseFast
+```
+
+On `ConfPack16`, `exact_probe` fixes 4 conflict binaries (`134.372 -> 50.639 ms`,
+**2.65x**), and `exact_probe + exact_cover` closes the instance at the root node
+(`134.372 -> 3.939 ms`, **34.11x**, `299 -> 1` node). On `GAP3x10`, lifted
+`exact_cover` cuts nodes from `377 -> 195` (`557.222 -> 364.149 ms` vs no-cuts),
+and `cov+probe+rel(1)` speeds up solve time by **2.75x** (`421.124 -> 153.007 ms`,
+`285 -> 95` nodes); on `DagSched16`, `exact_probe` tightens `48` additional
+branch-union bounds beyond plain FBBT (`230.569 -> 192.365 ms`, `147 -> 117`
+nodes) and `probe+cov+rel(1)` reaches **8.16x** (`878.524 -> 107.678 ms`,
+`377 -> 39` nodes). Honest disclosure: standalone `exact_cover` can increase LP
+degeneracy and solve time on dense multi-knapsacks (`Knap18`: `375.054 -> 885.324 ms`;
+`Knap24`: `144.916 -> 357.697 ms`, though `Knap24 cov+probe+rel(1)` improves to
+`125.509 ms` / `93` nodes) and adds `+4.9%..+8.1%` root overhead on big-M `K8`.
+See [`docs/exact_cover.md`](docs/exact_cover.md),
+[`docs/rational_presolve.md`](docs/rational_presolve.md), and
+[`bench/V016_VERIFICATION.md`](bench/V016_VERIFICATION.md).
+
 ## Modules and implemented algorithms
 
 | Module | v0.1 implementation |
@@ -262,7 +311,8 @@ pruning (`Sched4 nodeGMI(d=2)`: `22.809 -> 60.228 ms`). See
 | `sparse.zig` | CSC/CSR, coalesced triplets, linear-time transpose, SpMV, contiguous column/row slices; threshold Markowitz LU; product-form rank-one eta updates and automatic refactor; exact minimum-degree symbolic ordering and sparse-factor LDLᵀ |
 | `simplex.zig`, `revised.zig` | Default two-phase sparse revised primal simplex; warm revised dual reoptimization; Devex reference-weight updates, optional recomputed primal steepest-edge pricing, Harris feasibility window, Bland mode/tie breaking; dense dictionary reference/fallback and snapshots |
 | `presolve.zig` | Conservative FBBT/singleton propagation, integer bound rounding, fixed-variable substitution, constant redundant-row removal, isolated-column diagnostics, primal and row-provenance reconstruction |
-| `rational_presolve.zig` | Opt-in checked-i128 exact-rational FBBT bound tightening (inward exact integer ceil/floor, outward binary64 continuous bounds, exact Farkas infeasibility attachment) |
+| `rational_presolve.zig` | Opt-in checked-i128 exact-rational FBBT bound tightening & 0–1 binary probing (inward exact integer ceil/floor, outward binary64 continuous bounds, conflict fixing & branch-union tightening, exact Farkas attachment) |
+| `exact_cover.zig` | Opt-in checked-i128/i256 exact-rational 0–1 knapsack cover cuts, exact sequential lifting, independent `CoverProof.verify` replay, and atomic batch admission |
 | `certificate.zig` | Standalone LP numerical verification and allocation-free checked i128 rational Farkas, optimality, and primal-ray proof verification |
 | `rational_basis.zig` | Standalone checked-i128 dense/CSR reduced structural-basis recovery, owned projections, exact identity replay and outward binary64 enclosure |
 | `exact_gmi.zig` | Opt-in source-bound root & bounded-subtree exact GMI compiler, multi-round cut loop, exact primitive stored rows, full proof replay, atomic batch admission |

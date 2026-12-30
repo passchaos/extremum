@@ -133,7 +133,7 @@ fn buildBinaryDagScheduling(g: A, comptime ntasks: usize) !DagInstance {
         };
     }
     // Disjunctive resource conflict pairs:
-    // y_p = 0 => s_b >= s_a + dur[a]; y_p = 1 => s_a >= s_b + dur[b].
+    // y_p = 1 => s_b >= s_a + dur[a]; y_p = 0 => s_a >= s_b + dur[b].
     for (0..num_pairs) |p| {
         const a = pair_a[p];
         const b = pair_b[p];

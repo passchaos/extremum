@@ -1,14 +1,16 @@
-# Checked Exact-Rational FBBT Presolve (`extremum.rational_presolve`, v0.1.5)
+# Checked Exact-Rational FBBT Presolve & 0–1 Binary Probing (`extremum.rational_presolve`, v0.1.5–v0.1.6)
 
 `extremum.rational_presolve` provides checked `i128` exact-rational
-feasibility-based bound tightening (FBBT) directly over linear `extremum.Model`
-instances, plus MILP integration (`milp.Options.exact_presolve = false` by
-default). It builds on `extremum.rational_basis` and `extremum.rational_dual`
-with zero external dependencies, zero C ABI, and zero floating-point tolerances.
+feasibility-based bound tightening (FBBT) and opt-in exact-rational 0–1 binary
+probing (`Options.probe_binary = false`, `milp.Options.exact_probe = false`)
+directly over linear `extremum.Model` instances, plus MILP integration
+(`milp.Options.exact_presolve = false` by default). It builds on
+`extremum.rational_basis` and `extremum.rational_dual` with zero external
+dependencies, zero C ABI, and zero floating-point tolerances.
 
-Also documented here are v0.1.5's deterministic MILP branching rules
-(`milp.BranchingRule`) and opt-in bounded subtree node exact-GMI
-(`milp.Options.exact_gmi_node_max_depth`).
+Also documented here are deterministic MILP branching rules
+(`milp.BranchingRule`, including v0.1.6's pre-observation `.reliability` rule)
+and opt-in bounded subtree node exact-GMI (`milp.Options.exact_gmi_node_max_depth`).
 
 ## Mathematical Contract (`extremum.rational_presolve`)
 
@@ -80,14 +82,45 @@ Ownership and callback guarantees:
 - `tightenInPlace` runs `presolve` on a separate clone and copies tightened
   bounds into `m.variables` **only** after `presolve` succeeds (`status == .tightened`),
   guaranteeing zero mutation of `m` on OOM, `error.SourceMutated`, or `.infeasible`.
+- **Verification scope (`Result.verify`)**: `Result.verify(m)` checks structural
+  source identity (`matches(m)`, identical costs/kinds/constraints/sense/offset),
+  strict bound monotonicity (`tightened.lower >= source.lower`,
+  `tightened.upper <= source.upper`), integer/binary domain validity, status
+  consistency, and `farkas.verify(&tightened)` when a Farkas witness is attached.
+  It is a structural/domain/monotonicity + Farkas verifier, **not** an
+  independent step-by-step replay of multi-round FBBT or binary-probing
+  derivations.
+
+## Opt-In Exact-Rational 0–1 Binary Probing (`probe_binary`, v0.1.6)
+
+When `Options.probe_binary = true` (or `milp.Options.exact_probe = true`,
+both default `false`), `presolve` runs bounded exact-rational probing passes
+(`max_probe_passes = 2`, `max_probe_vars = 64`, `probe_rounds = 8`) over
+unfixed binary variables `[0, 1]`:
+
+- Tentatively fixes `x_b = 0` and runs exact-rational FBBT (`probe_rounds`),
+  then tentatively fixes `x_b = 1` and runs exact-rational FBBT:
+  - If `x_b = 0` yields an exact rational contradiction (`lo > hi` or row
+    infeasibility) and `x_b = 1` is feasible -> fixes `x_b = 1` (`probe_fixings += 1`)
+    and adopts all tightened bounds proved on the `x_b = 1` branch;
+  - If `x_b = 1` contradicts and `x_b = 0` is feasible -> fixes `x_b = 0` and
+    adopts all tightened bounds proved on the `x_b = 0` branch;
+  - If **both** `x_b = 0` and `x_b = 1` contradict -> certifies global
+    `status = .infeasible` (`contradiction_kind = .binary_probe_conflict`,
+    `probe_conflicts += 1`);
+  - If both branches remain feasible -> intersects valid implications across both
+    branches via the exact convex-hull union `[min(lo_0, lo_1), max(hi_0, hi_1)]`
+    (`probe_bound_tightenings`), committed through inward integer (`ceilInt`/`floorInt`)
+    and outward continuous (`bounds().lower`/`bounds().upper`) rounding so **zero**
+    feasible points are ever excluded.
 
 ## Deterministic MILP Branching Rules (`milp.BranchingRule`)
 
 `milp.Options.branching` selects among three deterministic branching rules:
 
-- `.most_fractional` (**default**): preserves published v0.1.4 (`750efdca`)
-  variable selection and symmetric probing bit-for-bit (`0` diffs when all new
-  v0.1.5 opt-in flags are at their defaults).
+- `.most_fractional` (**default**): preserves published v0.1.4/v0.1.5
+  variable selection and symmetric probing bit-for-bit (`0` diffs when all
+  opt-in flags are at their defaults).
 - `.pseudocost`: tracks separate directional down (`x_j <= floor(v)`) and up
   (`x_j >= ceil(v)`) unit objective-gain histories `(down_costs, up_costs,
   down_obs, up_obs)`, initializes unobserved directions from the global average
@@ -96,11 +129,16 @@ Ownership and callback guarantees:
   `max(f_down * psi_down, 1e-6) * max(f_up * psi_up, 1e-6) + 1e-9 * (min + 0.1 * max)`,
   and breaks ties deterministically by lowest variable index `j`. Performs zero
   extra strong-branching probes beyond the two actual children.
-- `.reliability`: uses the same directional pseudocost product score, and
-  whenever the top candidate has `min(down_obs[j], up_obs[j]) < options.reliability`,
-  evaluates up to `options.strong_candidates` unreliable fractional candidates
-  ordered deterministically by descending pseudocost estimate (ties by lowest
-  `j`), updating directional pseudocosts from every probe while strictly
+- `.reliability` (updated in v0.1.6): uses the same directional pseudocost
+  product score, and checks **pre-observation** `@min(down_obs[j], up_obs[j]) < options.reliability`
+  before updating observation counts at the current node (so `reliability = 1`
+  performs 1 strong-branching probe on unobserved candidates rather than `0`).
+  Even if the initially selected top candidate is already reliable
+  (`min_obs >= options.reliability`), `.reliability` still scans and probes up to
+  `options.strong_candidates` unreliable fractional candidates (`probes = 1` if
+  `chosen_initial` was unreliable, else `0`) ordered deterministically by
+  descending pre-probe pseudocost estimate (ties by lowest `j`), comparing
+  actual child gain products on an apples-to-apples scale while strictly
   respecting `options.max_nodes`.
 
 Queue ordering, probing order, and pseudocost updates are strictly serial after

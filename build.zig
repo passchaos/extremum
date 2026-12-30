@@ -35,4 +35,10 @@ pub fn build(b: *std.Build) void {
     const run_v015 = b.addRunArtifact(v015_bench);
     if (b.args) |args| run_v015.addArgs(args);
     b.step("bench-v015", "Measure v0.1.5 exact rational presolve, branching rules, and subtree node GMI").dependOn(&run_v015.step);
+    const cover_example = b.addExecutable(.{ .name = "extremum-exact-cover-example", .root_module = b.createModule(.{ .root_source_file = b.path("examples/exact_cover.zig"), .target = target, .optimize = optimize, .imports = &.{.{ .name = "extremum", .module = mod }} }) });
+    b.step("example-exact-cover", "Run an ordinary public extremum.exact_cover and exact probing consumer").dependOn(&b.addRunArtifact(cover_example).step);
+    const v016_bench = b.addExecutable(.{ .name = "extremum-v016-bench", .root_module = b.createModule(.{ .root_source_file = b.path("bench/v016.zig"), .target = target, .optimize = optimize, .imports = &.{.{ .name = "extremum", .module = mod }} }) });
+    const run_v016 = b.addRunArtifact(v016_bench);
+    if (b.args) |args| run_v016.addArgs(args);
+    b.step("bench-v016", "Measure v0.1.6 exact rational cover cuts, sequential lifting, and 0-1 binary probing").dependOn(&run_v016.step);
 }
