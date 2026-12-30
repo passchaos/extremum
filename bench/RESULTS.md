@@ -1,4 +1,8 @@
-# Corrective-release ReleaseFast measurements
+# Historical corrective-release ReleaseFast measurements
+
+These default-path v0.1.1/v0.1.2 results remain historical. For the opt-in v0.1.3
+exact root GMI candidate and paired published-baseline measurements, see
+[EXACT_GMI_VERIFICATION.md](EXACT_GMI_VERIFICATION.md).
 
 Toolchain: pure Zig **0.16.0**, native **aarch64 Linux**, CPU only.
 Command: `zig build bench -Doptimize=ReleaseFast --summary all`, using

@@ -1,4 +1,4 @@
-# extremum 0.1.2
+# extremum 0.1.3
 
 **MILP safety erratum:** do not rely on v0.1.0 (`6fa047f`) MILP results.
 Independent adversarial review found an invalid cover cut from rounded sums,
@@ -109,12 +109,54 @@ See [`docs/rational_basis.md`](docs/rational_basis.md) for ownership/conventions
 [`bench/RATIONAL_BASIS_VERIFICATION.md`](bench/RATIONAL_BASIS_VERIFICATION.md) for
 independent validation and payload formulas.
 
-**This release does not integrate rational recovery into MILP.** Solver
-algorithms and acceptance remain unchanged from corrective v0.1.1. Row replay
-proves the supplied identity, not feasibility, integrality, source equivalence,
-a full inverse for an arbitrary forged row, cut validity, or a branch-and-cut
-trace. Checked arithmetic may reject a representable result after intermediate
-overflow; `max_structural=128` is not a total-memory/completeness guarantee.
+The standalone row API still proves only the supplied identity, not feasibility,
+integrality, source equivalence, a full inverse for an arbitrary forged row, or
+a complete branch-and-cut trace. Checked arithmetic may reject a representable
+result after intermediate overflow; `max_structural=128` is not a total-memory or
+completeness guarantee.
+
+## Opt-in exact root GMI (v0.1.3)
+
+`solveMilp(.{ .exact_gmi = true })` can now recover a root basis row with checked
+rational arithmetic, derive a source-bound Gomory mixed-integer cut, and verify
+the **actual stored binary64 row**. The default is **false**; the CLI continues
+to use the default numerical solver. No C ABI or external dependency is added.
+
+```sh
+$ZIG build example-exact-gmi -Doptimize=ReleaseSafe
+$ZIG build bench-exact-gmi -Doptimize=ReleaseFast
+```
+
+The public `extremum.exact_gmi` module exposes owned `Context` and `Proof`,
+`context`, `compile`, and atomic `separate`. Use
+`proof.verify(&context, &authoritative_model)`; `verifyStored` alone only checks
+representation and does not authenticate the mathematical source.
+
+Cuts use an exact finite-lower, one-to-one canonical map and conservatively treat
+every slack as continuous. A nonrepresentable primitive row, shifted RHS,
+unsupported map, or checked overflow is rejected or skipped, never rounded into
+a claimed exact cut. OOM or source changes during timing observations append
+none of the staged batch. Model ownership and borrowed-input lifetime rules still
+apply; arbitrary reentrant allocation or concurrent mutation is unsupported.
+
+Exact mode also tries a bounded adjacent-f64 incumbent search after numerical
+fixed-integer repair fails: at most eight continuous coordinates, each at its
+predecessor/current/successor. This is a heuristic, **not** a feasibility tolerance
+or an exact primal solver. All returned incumbents still pass zero-tolerance
+source feasibility and exact integrality, and it never weakens lower bounds.
+
+On the synthetic K8 instance, five paired process-isolated runs reduced
+**91 nodes / 0 cuts to 1 node / 8 exact cuts**. Against published v0.1.2, measured
+median time fell from **377.633 to 25.940 ms** (1T option, **14.56x**) and
+**284.515 to 25.958 ms** (4T option, **10.96x**). This is not a general solver
+speedup or four-thread scaling claim. Exact-disabled candidate medians were
+383.673/288.043 ms: a measured **1.60%/1.24% slowdown**, not a zero-regression claim.
+Requested-byte peak was 2,593,136 -> 363,616 B; this is not allocator RSS.
+
+See [API, algebra and limits](docs/exact_gmi.md) and
+[qualification and benchmark evidence](bench/EXACT_GMI_VERIFICATION.md).
+Explicit numerical failures remain part of the supported fail-closed contract;
+no industrial-completeness or exact MILP proof-trace claim is made.
 
 ## Modules and implemented algorithms
 
@@ -124,7 +166,8 @@ overflow; `max_structural=128` is not a total-memory/completeness guarantee.
 | `simplex.zig`, `revised.zig` | Default two-phase sparse revised primal simplex; warm revised dual reoptimization; Devex reference-weight updates, optional recomputed primal steepest-edge pricing, Harris feasibility window, Bland mode/tie breaking; dense dictionary reference/fallback and snapshots |
 | `presolve.zig` | Conservative FBBT/singleton propagation, integer bound rounding, fixed-variable substitution, constant redundant-row removal, isolated-column diagnostics, primal and row-provenance reconstruction |
 | `certificate.zig` | Standalone LP numerical verification and allocation-free checked i128 rational Farkas, optimality, and primal-ray proof verification |
-| `rational_basis.zig` | Standalone checked-i128 dense/CSR reduced structural-basis recovery, owned projections, exact identity replay and outward binary64 enclosure; not yet integrated into MILP |
+| `rational_basis.zig` | Standalone checked-i128 dense/CSR reduced structural-basis recovery, owned projections, exact identity replay and outward binary64 enclosure |
+| `exact_gmi.zig` | Opt-in source-bound root GMI compiler, exact primitive stored rows, full proof replay, atomic batch admission |
 | `milp.zig` | Best-bound or depth-diving queue, reliability/strong probing and pseudocosts, warm child solves, root GMI/MIR/binary-cover separation, rounding/continuous repair, L1 feasibility pump, LP diving, deterministic sibling parallelism |
 | `curvature.zig` | Original-Hessian PSD certification: outward-rounded diagonal dominance or exact dyadic, arbitrary-precision Bareiss elimination; no regularization/sign tolerance |
 | `qp.zig` | Cached sparse-factor ADMM, adaptive rho, column equilibration, QP active-KKT polish, full Euclidean 3D Coulomb cone projection and coupled multi-contact SOCP |
@@ -157,8 +200,9 @@ exact source-to-canonical equivalence; GMI additionally checks the dictionary ro
 identity, while MIR uses the original canonical rows. Coefficients/RHS are weakened
 outward and every nonzero coefficient is retained. Approximate unverified tableau
 rows are skipped, not certified. This can materially increase solve time; current
-K8 and scheduling benchmarks admit zero mixed cuts. Exact rational basis recovery
-is now available as a standalone public API, but is not used by this MILP path.
+K8 and scheduling benchmarks admit zero mixed cuts on the default path.
+The separate opt-in exact root compiler above can recover additional valid cuts;
+default legacy admission and acceptance are unchanged.
 
 Unbounded MILP results require an exact integer-feasible source base and verified
 integer ray; fractional LP bases are branched instead. General rational-ray scaling
@@ -272,12 +316,22 @@ independent validation. Quadratic/conic models use the Zig builder.
 
 ## Validation
 
-Latest parent verification: **89/89 tests pass in Debug, ReleaseSafe and ReleaseFast**:
-the unchanged 72 solver tests and 17 standalone rational-basis tests include the
-exercised exhaustive OOM paths, with no reported leaks. The
-ReleaseSafe installed CLI passes version, optimal MPS/MILP, infeasible, and
-unbounded smoke checks. Formatting, `git diff --check`, certificate line count,
-and ReleaseFast benchmark assertions all pass.
+The v0.1.3 solver candidate passes **113/113 tests in Debug, ReleaseSafe and
+ReleaseFast**, including exercised exhaustive OOM paths. Independent rational
+oracles check full basis equations, GMI coefficients and source integer-fiber
+vertices, rather than treating the solver's own verifier as the oracle.
+
+The parent corpus has 184 models and 1,499 MILP profiles per mode: 1,323 returned
+results pass its independent checks and **176 calls fail explicitly** with
+`IntegralRelaxationNumericalFailure`. The separately authored reviewer corpus,
+replayed by the parent on the repaired candidate, has 134 models and 864 MILP
+profiles: 805 checked results and **59 explicit numerical failures**. These
+failures are not counted as solved cases.
+
+The ordinary public consumer passes all three modes. The ReleaseSafe installed
+CLI passes version, optimal MPS/MILP, infeasible/unbounded, and five usage/error
+checks. Complete provenance, counts, limitations and release-packaging checks
+are recorded in `bench/EXACT_GMI_VERIFICATION.md`.
 
 Debug and ReleaseSafe tests use `std.testing.allocator` with leak checking. The
 suite includes exact/f64 certificate tampering, sparse transpose/slices/LU eta/

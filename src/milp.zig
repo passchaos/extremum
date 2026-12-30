@@ -6,8 +6,9 @@ const model = @import("model.zig");
 const simplex = @import("simplex.zig");
 const cert = @import("certificate.zig");
 const cut_math = @import("milp_cuts.zig");
+const exact_gmi = @import("exact_gmi.zig");
 const Allocator = std.mem.Allocator;
-pub const Options = struct { max_nodes: usize = 100000, tolerance: f64 = 1e-7, threads: usize = 1, strong_candidates: usize = 3, reliability: usize = 2, diving: bool = false, cuts: bool = true, cut_rounds: usize = 2, pump_iterations: usize = 4 };
+pub const Options = struct { max_nodes: usize = 100000, tolerance: f64 = 1e-7, threads: usize = 1, strong_candidates: usize = 3, reliability: usize = 2, diving: bool = false, cuts: bool = true, cut_rounds: usize = 2, pump_iterations: usize = 4, exact_gmi: bool = false, exact_gmi_options: exact_gmi.Options = .{} };
 pub const Status = enum { optimal, infeasible, unbounded, node_limit };
 pub const Solution = struct {
     allocator: Allocator,
@@ -17,6 +18,7 @@ pub const Solution = struct {
     best_bound: f64,
     nodes: usize,
     cuts: usize,
+    exact_gmi_stats: exact_gmi.Stats = .{},
     pub fn deinit(s: *Solution) void {
         s.allocator.free(s.x);
         s.* = undefined;
@@ -328,6 +330,7 @@ pub fn solve(original: *const model.Model, o: Options) !Solution {
         queue.deinit(g);
     }
     var cuts: usize = 0;
+    var exact_stats = exact_gmi.Stats{};
     var bound: f64 = model.inf;
     {
         var root = try original.clone(g);
@@ -344,8 +347,11 @@ pub fn solve(original: *const model.Model, o: Options) !Solution {
         const lp_options = relaxationOptions(original, if (o.cuts) .dictionary else .revised);
         var relax = try solveRelaxation(&root, lp_options, null);
         errdefer relax.deinit();
-        if (o.cuts) for (0..o.cut_rounds) |_| {
-            const added = try mixedCuts(&root, &relax, 8);
+        if (o.cuts or o.exact_gmi) for (0..o.cut_rounds) |_| {
+            var added: usize = if (o.cuts) try mixedCuts(&root, &relax, 8) else 0;
+            // Preserve legacy behavior; exact compilation needs a frozen epoch.
+            // If legacy separation changed rows, retry exact on the fresh LP.
+            if (o.exact_gmi and added == 0) added = try exact_gmi.separate(&root, &relax, 8, o.exact_gmi_options, &exact_stats);
             if (added == 0) break;
             cuts += added;
             const fresh = try solveRelaxation(&root, lp_options, null);
@@ -367,7 +373,9 @@ pub fn solve(original: *const model.Model, o: Options) !Solution {
     const observations = try g.alloc(usize, x.len);
     defer g.free(observations);
     @memset(observations, 0);
-    return search(original, o, g, &queue, x, &incumbent, &bound, &nodes, &serial, costs, observations, cuts);
+    var result = try search(original, o, g, &queue, x, &incumbent, &bound, &nodes, &serial, costs, observations, cuts);
+    result.exact_gmi_stats = exact_stats;
+    return result;
 }
 fn record(original: *const model.Model, candidate: []const f64, _: f64, x: []f64, incumbent: *f64) bool {
     if (!feasible(original, candidate, 0, true)) return false;
@@ -377,6 +385,46 @@ fn record(original: *const model.Model, candidate: []const f64, _: f64, x: []f64
         @memcpy(x, candidate);
     }
     return true;
+}
+/// Bounded binary64-lattice incumbent search, never a feasibility tolerance.
+/// Redundant exact cuts may move a floating LP vertex by a few ULPs. Search the
+/// immediate predecessor/current/successor Cartesian box of at most 8 continuous
+/// coordinates; integer coordinates stay fixed. Every trial must pass the same
+/// exact source feasibility and outward objective checks as any other incumbent.
+/// This heuristic may fail and never changes a lower bound or closes a node.
+fn recordContinuousNeighbors(original: *const model.Model, reference: []const f64, x: []f64, incumbent: *f64) !bool {
+    if (reference.len != original.variables.items.len) return false;
+    var axes: [8]usize = undefined;
+    var count: usize = 0;
+    var trials: usize = 1;
+    for (reference, original.variables.items, 0..) |v, b, j| {
+        if (!std.math.isFinite(v)) return false;
+        if (b.kind != .continuous) {
+            if (v != @round(v)) return false;
+        } else {
+            if (count == axes.len) return false;
+            axes[count] = j;
+            count += 1;
+            trials *= 3;
+        }
+    }
+    if (count == 0) return false;
+    const candidate = try original.allocator.dupe(f64, reference);
+    defer original.allocator.free(candidate);
+    for (0..trials) |trial| {
+        var digits = trial;
+        for (axes[0..count]) |j| {
+            candidate[j] = switch (digits % 3) {
+                0 => reference[j],
+                1 => std.math.nextAfter(f64, reference[j], -model.inf),
+                2 => std.math.nextAfter(f64, reference[j], model.inf),
+                else => unreachable,
+            };
+            digits /= 3;
+        }
+        if (record(original, candidate, 0, x, incumbent)) return true;
+    }
+    return false;
 }
 /// L1 feasibility pump with integer fixing/continuous repair and deterministic
 /// cycle diversification. It never changes the branch-and-bound proof bound.
@@ -530,7 +578,12 @@ fn search(original: *const model.Model, o: Options, g: Allocator, queue: *std.Ar
                 };
                 var repaired = try solveRelaxation(&fixed, .{ .tolerance = node.relax_tolerance }, null);
                 defer repaired.deinit();
-                if (repaired.status != .optimal or !record(original, repaired.x, o.tolerance, x, incumbent)) return error.IntegralRelaxationNumericalFailure;
+                var recorded = repaired.status == .optimal and record(original, repaired.x, o.tolerance, x, incumbent);
+                // Keep exact-disabled behavior byte-for-byte unchanged. This is
+                // an opt-in incumbent heuristic, not a weaker numerical gate.
+                if (!recorded and o.exact_gmi and repaired.status == .optimal)
+                    recorded = try recordContinuousNeighbors(original, repaired.x, x, incumbent);
+                if (!recorded) return error.IntegralRelaxationNumericalFailure;
                 // Never close an integral-looking node using a merely tolerant
                 // LP objective. Its rigorous lower bound must close the gap.
                 if (!closesGap(node.lower_bound, incumbent.*, o.tolerance)) return error.UncertifiedRelaxationBound;
@@ -638,3 +691,39 @@ pub const DagExtractionMilp = struct {
         return m.solveMilp(o);
     }
 };
+
+fn neighborOomCase(a: Allocator) !void {
+    var m = model.Model.init(a);
+    defer m.deinit();
+    _ = try m.addInteger(0, 0, 0);
+    _ = try m.addVar(0.25, 1, 1);
+    var best: [2]f64 = .{ 0, 0 };
+    var incumbent = model.inf;
+    const near = [_]f64{ 0, std.math.nextAfter(f64, 0.25, 0) };
+    try std.testing.expect(!feasible(&m, &near, 0, true));
+    try std.testing.expect(try recordContinuousNeighbors(&m, &near, &best, &incumbent));
+    try std.testing.expectEqual(@as(f64, 0.25), best[1]);
+    try std.testing.expectEqual(@as(f64, 0.25), incumbent);
+    try std.testing.expect(feasible(&m, &best, 0, true));
+}
+test "bounded continuous-neighbor incumbent search exhaustive OOM" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, neighborOomCase, .{});
+}
+test "bounded continuous-neighbor search never relaxes equality integer or dimensional limits" {
+    const a = std.testing.allocator;
+    var m = model.Model.init(a);
+    defer m.deinit();
+    _ = try m.addInteger(0, 1, 0);
+    _ = try m.addVar(0, 1, 1);
+    _ = try m.addConstraint(&.{.{ .variable = 1, .coefficient = 3 }}, 1, 1);
+    var out: [2]f64 = .{ 0, 0 };
+    var incumbent = model.inf;
+    try std.testing.expect(!try recordContinuousNeighbors(&m, &.{ 0, 1.0 / 3.0 }, &out, &incumbent));
+    try std.testing.expect(!try recordContinuousNeighbors(&m, &.{ 0.25, 1.0 / 3.0 }, &out, &incumbent));
+    try std.testing.expect(!try recordContinuousNeighbors(&m, &.{ 0, model.inf }, &out, &incumbent));
+    try std.testing.expectEqual(model.inf, incumbent);
+    for (0..8) |_| _ = try m.addVar(0, 1, 0);
+    const too_many = [_]f64{0} ** 10;
+    var large_out = too_many;
+    try std.testing.expect(!try recordContinuousNeighbors(&m, &too_many, &large_out, &incumbent));
+}

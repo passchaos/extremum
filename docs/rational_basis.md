@@ -1,20 +1,20 @@
-# Frozen exact-rational basis-row foundation
+# Exact-rational basis-row foundation
 
-This is an **isolated next-milestone module**, not a change to the current MILP
-solver or corrective release. Its only production import is `std`. No package
-root, build manifest, version, CLI, trusted certificate, model, or MILP code is
-changed. No cross-repo integration is performed. The prior sparse-LP plan remains
-paused; this module does not claim to implement that milestone.
+This std-only module is publicly exported as `extremum.rational_basis` since
+v0.1.2. Its row-identity contract is unchanged. V0.1.3's separate, opt-in
+`exact_gmi` compiler consumes it and adds source/integrality/cut verification;
+those properties do not follow from a standalone row replay.
 
 Files:
 
 - `src/rational_basis.zig`: checked i128 rational arithmetic, exact binary64 input
   conversion, tight outward binary64 enclosures, dense/CSR canonical input,
   projection, and reduced basis-row recovery.
-- `src/rational_basis_test.zig`: standalone tests; deliberately not imported by
-  the current package root or build.
-- `bench/rational_basis.zig`: standalone CPU benchmark, also not built by the
-  current package build.
+- `src/rational_basis_test.zig`: included by the package's test root.
+- `bench/rational_basis.zig`: `zig build bench-rational-basis`.
+- `examples/rational_basis.zig`: `zig build example-rational-basis`.
+
+No cross-repository integration or fully sparse-LP milestone is claimed.
 
 ## Algebra and API
 
