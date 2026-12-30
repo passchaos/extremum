@@ -1,0 +1,121 @@
+# Checked Exact-Rational FBBT Presolve (`extremum.rational_presolve`, v0.1.5)
+
+`extremum.rational_presolve` provides checked `i128` exact-rational
+feasibility-based bound tightening (FBBT) directly over linear `extremum.Model`
+instances, plus MILP integration (`milp.Options.exact_presolve = false` by
+default). It builds on `extremum.rational_basis` and `extremum.rational_dual`
+with zero external dependencies, zero C ABI, and zero floating-point tolerances.
+
+Also documented here are v0.1.5's deterministic MILP branching rules
+(`milp.BranchingRule`) and opt-in bounded subtree node exact-GMI
+(`milp.Options.exact_gmi_node_max_depth`).
+
+## Mathematical Contract (`extremum.rational_presolve`)
+
+Given a linear `Model` with variable bounds `l_j <= x_j <= u_j` and constraint
+rows `L_r <= sum_k a_{r,k} x_{j_k} <= U_r`:
+
+1. **Exact dyadic input conversion**: finite binary64 bounds and coefficients
+   convert losslessly via `Rational.fromF64` (checked `i128` numerator and
+   positive `i128` denominator). Quadratic or conic models (`quadratic.items.len != 0`
+   or `cones.items.len != 0`), `NaN`, or invalid infinite bounds (`lower == +inf`,
+   `upper == -inf`) fail closed with `error.NotLinear`, `error.NonFinite`,
+   `error.InvalidBounds`, or `error.InvalidTerm`.
+2. **Initial domain tightening**:
+   - `.binary` bounds intersect `[0, 1]`;
+   - `.integer` / `.binary` finite bounds tighten inward to exact `@ceil(lower)`
+     and `@floor(upper)`.
+3. **Iterative exact-rational FBBT (`max_rounds`, default `32`)**:
+   For each representable linear row and nonzero term `a_k x_j`:
+   - Upper row bound `U_r < +inf` when all other terms have finite minimum
+     activity `min_other` implies `(a_k x_j) <= U_r - min_other`:
+     - `a_k > 0`: `x_j <= (U_r - min_other) / a_k`;
+     - `a_k < 0`: `x_j >= (U_r - min_other) / a_k`.
+   - Lower row bound `L_r > -inf` when all other terms have finite maximum
+     activity `max_other` implies `(a_k x_j) >= L_r - max_other`:
+     - `a_k > 0`: `x_j >= (L_r - max_other) / a_k`;
+     - `a_k < 0`: `x_j <= (L_r - max_other) / a_k`.
+   - Single-infinite-term propagation is supported: if only `x_j` itself lacks a
+     finite bound in `min_act` or `max_act`, `min_other` / `max_other` is still
+     finite and tightens `x_j` from `±inf` to a finite bound.
+4. **Zero-exclusion rounding discipline (soundness over `P_I`)**:
+   - **Integer / binary variables (`kind != .continuous`)**: tighten strictly
+     **inward** via exact rational `ceilInt(lo_Q)` and `floorInt(hi_Q)` stored
+     via `toF64Exact` + roundtrip verification.
+   - **Continuous variables (`kind == .continuous`)**: tighten strictly
+     **outward** via `lo_Q.bounds().lower <= lo_Q` and
+     `hi_Q.bounds().upper >= hi_Q`. Non-dyadic feasible values (such as `1/3`,
+     `1/5`, `2/7`) are **never** shaved off by binary64 rounding!
+5. **Exact rational contradiction & Farkas attachment**:
+   - Before rounding a candidate bound `cand` for `x_j`, exact cross-multiplied
+     rational comparison (`i256`) checks `cand < var_lo[j]` (for upper updates)
+     or `cand > var_hi[j]` (for lower updates), catching contradictions even
+     when two distinct rationals share a 1-ULP binary64 boundary (e.g.
+     `x_j >= fl_up(1/3)` with `3 x_j <= 1`).
+   - Whole-row contradictions (`min_act > U_r`, `max_act < L_r`, infeasible
+     0-term constant rows, or `L_r > U_r`) and variable contradictions
+     (`l_j > u_j`) return `status = .infeasible` and attach a replayable
+     `rational_dual.FarkasCertificate` (`Result.farkas`) whenever representable
+     in `i128` against `Result.tightened`.
+6. **Clean fail-closed / overflow-skip behavior**:
+   - Intermediate `i128` overflow (`2^100 * x_0 + 2^-100 * x_1`), unrepresentable
+     dyadics (`1e-40`), or unrepresentable `f64` integer endpoints increment
+     `Stats.overflow_skips` (`Result.overflow_skips`) and skip only that
+     step/row without corrupting any already-proved bound.
+
+## Public API, Snapshot & Rollback Contract
+
+- `presolve(allocator, model, options, stats) !Result`
+- `tightenInPlace(model, options, stats) !Status`
+- `ceilInt(q) !Rational` / `floorInt(q) !Rational`
+- `Result.verify(live_model) !bool` / `Result.matches(live_model) bool`
+
+Ownership and callback guarantees:
+
+- `presolve` clones `source` **before** invoking any `Clock.now` callback,
+  computes on an isolated `work` clone, records elapsed time saturatingly
+  (`presolve_ns +|= dt`), and checks `sameModel(&source, m)` **after** the final
+  `Clock.now` call. Any value-level source mutation fails closed with
+  `error.SourceMutated`.
+- `tightenInPlace` runs `presolve` on a separate clone and copies tightened
+  bounds into `m.variables` **only** after `presolve` succeeds (`status == .tightened`),
+  guaranteeing zero mutation of `m` on OOM, `error.SourceMutated`, or `.infeasible`.
+
+## Deterministic MILP Branching Rules (`milp.BranchingRule`)
+
+`milp.Options.branching` selects among three deterministic branching rules:
+
+- `.most_fractional` (**default**): preserves published v0.1.4 (`750efdca`)
+  variable selection and symmetric probing bit-for-bit (`0` diffs when all new
+  v0.1.5 opt-in flags are at their defaults).
+- `.pseudocost`: tracks separate directional down (`x_j <= floor(v)`) and up
+  (`x_j >= ceil(v)`) unit objective-gain histories `(down_costs, up_costs,
+  down_obs, up_obs)`, initializes unobserved directions from the global average
+  observed directional pseudocost (`1.0` prior when none observed), scores
+  candidates with the standard product rule
+  `max(f_down * psi_down, 1e-6) * max(f_up * psi_up, 1e-6) + 1e-9 * (min + 0.1 * max)`,
+  and breaks ties deterministically by lowest variable index `j`. Performs zero
+  extra strong-branching probes beyond the two actual children.
+- `.reliability`: uses the same directional pseudocost product score, and
+  whenever the top candidate has `min(down_obs[j], up_obs[j]) < options.reliability`,
+  evaluates up to `options.strong_candidates` unreliable fractional candidates
+  ordered deterministically by descending pseudocost estimate (ties by lowest
+  `j`), updating directional pseudocosts from every probe while strictly
+  respecting `options.max_nodes`.
+
+Queue ordering, probing order, and pseudocost updates are strictly serial after
+worker join, so `threads = 1` and `threads = 4` produce identical status,
+objective, bound, primal vector, node count, and cut count across all three
+branching rules.
+
+## Known Limitations
+
+- `rational_presolve` tightens variable bounds and certifies row/bound
+  infeasibility; it does **not** eliminate columns, aggregate multi-row
+  substitutions, or perform LP dual postsolve reconstruction.
+- Checked `i128` arithmetic skips rows/terms that overflow `i128` or lie outside
+  the dyadic `i128` exponent range (`2^-126 .. 2^126`), leaving bounds sound
+  but potentially untightened on extreme-scale inputs.
+- Subtree node exact-GMI (`exact_gmi_node_max_depth > 0`) enlarges node LPs and
+  can increase wall-clock solve time when node cuts do not prune enough search
+  subtrees to amortize simplex re-solves (disclosed in `bench/V015_VERIFICATION.md`).

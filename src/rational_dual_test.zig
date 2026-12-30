@@ -996,3 +996,29 @@ test "seeded 60-LP mixed-bound exact rational dual and Farkas oracle" {
     try std.testing.expect(opt_count >= 15);
     try std.testing.expect(inf_count >= 5);
 }
+
+test "saturating certify_ns handles synthetic maxInt(u64) clock jumps without overflow" {
+    var m = model.Model.init(g);
+    defer m.deinit();
+    _ = try m.addVar(0, model.inf, -1);
+    _ = try m.addConstraint(&.{.{ .variable = 0, .coefficient = 2 }}, -model.inf, 5);
+
+    const MaxClock = struct {
+        calls: usize = 0,
+        fn now(raw: *anyopaque) i128 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            return if (self.calls % 2 == 1) 0 else @as(i128, std.math.maxInt(u64)) * 2;
+        }
+    };
+    var clk = MaxClock{};
+    var stats = rd.Stats{};
+    const opts = rd.Options{ .clock = .{ .context = &clk, .now = MaxClock.now } };
+    for (0..3) |_| {
+        var cert = try rd.certifyDual(g, &m, &.{q(-1, 2)}, opts, &stats);
+        defer cert.deinit();
+        try std.testing.expect(try cert.verify(&m));
+    }
+    try std.testing.expectEqual(std.math.maxInt(u64), stats.certify_ns);
+    try std.testing.expectEqual(@as(usize, 3), stats.dual_certified);
+}

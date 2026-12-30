@@ -8,8 +8,30 @@ const cert = @import("certificate.zig");
 const cut_math = @import("milp_cuts.zig");
 const exact_gmi = @import("exact_gmi.zig");
 const rational_dual = @import("rational_dual.zig");
+const rational_presolve = @import("rational_presolve.zig");
 const Allocator = std.mem.Allocator;
-pub const Options = struct { max_nodes: usize = 100000, tolerance: f64 = 1e-7, threads: usize = 1, strong_candidates: usize = 3, reliability: usize = 2, diving: bool = false, cuts: bool = true, cut_rounds: usize = 2, pump_iterations: usize = 4, exact_gmi: bool = false, exact_gmi_max_rounds: usize = 1, exact_gmi_options: exact_gmi.Options = .{}, exact_dual_bound: bool = false, exact_dual_options: rational_dual.Options = .{} };
+pub const BranchingRule = enum { most_fractional, pseudocost, reliability };
+pub const Options = struct {
+    max_nodes: usize = 100000,
+    tolerance: f64 = 1e-7,
+    threads: usize = 1,
+    strong_candidates: usize = 3,
+    reliability: usize = 2,
+    branching: BranchingRule = .most_fractional,
+    diving: bool = false,
+    cuts: bool = true,
+    cut_rounds: usize = 2,
+    pump_iterations: usize = 4,
+    exact_presolve: bool = false,
+    exact_presolve_options: rational_presolve.Options = .{},
+    exact_gmi: bool = false,
+    exact_gmi_max_rounds: usize = 1,
+    exact_gmi_node_max_depth: usize = 0,
+    exact_gmi_node_max_rounds: usize = 1,
+    exact_gmi_options: exact_gmi.Options = .{},
+    exact_dual_bound: bool = false,
+    exact_dual_options: rational_dual.Options = .{},
+};
 pub const Status = enum { optimal, infeasible, unbounded, node_limit };
 pub const Solution = struct {
     allocator: Allocator,
@@ -19,6 +41,7 @@ pub const Solution = struct {
     best_bound: f64,
     nodes: usize,
     cuts: usize,
+    exact_presolve_stats: rational_presolve.Stats = .{},
     exact_gmi_stats: exact_gmi.Stats = .{},
     exact_dual_stats: rational_dual.Stats = .{},
     pub fn deinit(s: *Solution) void {
@@ -382,13 +405,48 @@ pub fn solve(original: *const model.Model, o: Options) !Solution {
         for (queue.items) |*n| n.deinit();
         queue.deinit(g);
     }
+    const x = try g.alloc(f64, original.variables.items.len);
+    errdefer g.free(x);
+    @memset(x, 0);
     var cuts: usize = 0;
+    var presolve_stats = rational_presolve.Stats{};
     var exact_stats = exact_gmi.Stats{};
     var dual_stats = rational_dual.Stats{};
+    const gmi_start = if (o.exact_gmi) gmiClockNow(o.exact_gmi_options) else 0;
     var bound: f64 = model.inf;
     {
         var root = try original.clone(g);
         errdefer root.deinit();
+        if (o.exact_presolve) {
+            var pres = try rational_presolve.presolve(g, original, o.exact_presolve_options, &presolve_stats);
+            defer pres.deinit();
+            if (pres.status == .infeasible) {
+                if (o.exact_dual_bound and pres.farkas != null) {
+                    dual_stats.farkas_attempted += 1;
+                    dual_stats.farkas_certified += 1;
+                    if (pres.farkas.?.kind == .linear) dual_stats.farkas_from_candidate += 1 else dual_stats.farkas_from_bounds += 1;
+                }
+                root.deinit();
+                return .{
+                    .allocator = g,
+                    .status = .infeasible,
+                    .x = x,
+                    .objective = model.inf,
+                    .best_bound = model.inf,
+                    .nodes = 0,
+                    .cuts = 0,
+                    .exact_presolve_stats = presolve_stats,
+                    .exact_gmi_stats = exact_stats,
+                    .exact_dual_stats = dual_stats,
+                };
+            }
+            if (pres.status == .tightened) {
+                for (root.variables.items, pres.tightened.variables.items) |*dst, src| {
+                    dst.lower = src.lower;
+                    dst.upper = src.upper;
+                }
+            }
+        }
         for (root.variables.items) |*v| if (v.kind != .continuous) {
             v.lower = @ceil(v.lower);
             v.upper = @floor(v.upper);
@@ -410,7 +468,6 @@ pub fn solve(original: *const model.Model, o: Options) !Solution {
             relax = fresh;
         };
         if (o.exact_gmi and o.exact_gmi_max_rounds > 0) {
-            const gmi_start = gmiClockNow(o.exact_gmi_options);
             for (0..o.exact_gmi_max_rounds) |round| {
                 if (relax.status != .optimal or isIntegral(&root, &relax)) break;
                 if (round > 0 and round >= o.max_nodes) {
@@ -441,9 +498,6 @@ pub fn solve(original: *const model.Model, o: Options) !Solution {
         const root_bound = try relaxationBoundForNode(&root, &relax, o, &dual_stats);
         try queue.append(g, .{ .m = root, .lp = relax, .lower_bound = root_bound, .relax_tolerance = lp_options.tolerance, .depth = 0, .serial = 0 });
     }
-    const x = try g.alloc(f64, original.variables.items.len);
-    errdefer g.free(x);
-    @memset(x, 0);
     var incumbent = model.inf;
     var nodes: usize = 1;
     var serial: usize = 1;
@@ -453,7 +507,33 @@ pub fn solve(original: *const model.Model, o: Options) !Solution {
     const observations = try g.alloc(usize, x.len);
     defer g.free(observations);
     @memset(observations, 0);
-    var result = try search(original, o, g, &queue, x, &incumbent, &bound, &nodes, &serial, costs, observations, cuts, &dual_stats);
+    const nvars = x.len;
+    const directional = o.branching != .most_fractional;
+    const down_costs = try g.alloc(f64, if (directional) nvars else 0);
+    defer g.free(down_costs);
+    const up_costs = try g.alloc(f64, if (directional) nvars else 0);
+    defer g.free(up_costs);
+    const down_obs = try g.alloc(usize, if (directional) nvars else 0);
+    defer g.free(down_obs);
+    const up_obs = try g.alloc(usize, if (directional) nvars else 0);
+    defer g.free(up_obs);
+    if (directional) {
+        @memset(down_costs, 0);
+        @memset(up_costs, 0);
+        @memset(down_obs, 0);
+        @memset(up_obs, 0);
+    }
+    var bstate = BranchState{
+        .costs = costs,
+        .observations = observations,
+        .down_costs = down_costs,
+        .up_costs = up_costs,
+        .down_obs = down_obs,
+        .up_obs = up_obs,
+        .gmi_start = gmi_start,
+    };
+    var result = try search(original, o, g, &queue, x, &incumbent, &bound, &nodes, &serial, &bstate, &cuts, &exact_stats, &dual_stats);
+    result.exact_presolve_stats = presolve_stats;
     result.exact_gmi_stats = exact_stats;
     result.exact_dual_stats = dual_stats;
     return result;
@@ -591,7 +671,109 @@ fn dive(node: *const Node, original: *const model.Model, o: Options, x: []f64, i
         lp = next;
     }
 }
-fn search(original: *const model.Model, o: Options, g: Allocator, queue: *std.ArrayList(Node), x: []f64, incumbent: *f64, bound: *f64, nodes: *usize, serial: *usize, costs: []f64, observations: []usize, cuts: usize, dual_stats: *rational_dual.Stats) !Solution {
+const BranchState = struct {
+    costs: []f64,
+    observations: []usize,
+    down_costs: []f64,
+    up_costs: []f64,
+    down_obs: []usize,
+    up_obs: []usize,
+    gmi_start: i128,
+
+    fn avgDown(b: *const BranchState) f64 {
+        var sum: f64 = 0;
+        var cnt: usize = 0;
+        for (b.down_costs, b.down_obs) |c, k| if (k > 0) {
+            sum += c;
+            cnt += 1;
+        };
+        return if (cnt > 0) sum / @as(f64, @floatFromInt(cnt)) else 1.0;
+    }
+
+    fn avgUp(b: *const BranchState) f64 {
+        var sum: f64 = 0;
+        var cnt: usize = 0;
+        for (b.up_costs, b.up_obs) |c, k| if (k > 0) {
+            sum += c;
+            cnt += 1;
+        };
+        return if (cnt > 0) sum / @as(f64, @floatFromInt(cnt)) else 1.0;
+    }
+
+    fn productScore(d_down: f64, d_up: f64) f64 {
+        const eps: f64 = 1e-6;
+        return @max(d_down, eps) * @max(d_up, eps) + 1e-9 * (@min(d_down, d_up) + 0.1 * @max(d_down, d_up));
+    }
+
+    fn candidateScore(b: *const BranchState, j: usize, v: f64, avg_down: f64, avg_up: f64) f64 {
+        const f_down = v - @floor(v);
+        const f_up = @ceil(v) - v;
+        const psi_d = if (b.down_obs[j] > 0) b.down_costs[j] else avg_down;
+        const psi_u = if (b.up_obs[j] > 0) b.up_costs[j] else avg_up;
+        return productScore(f_down * psi_d, f_up * psi_u);
+    }
+
+    fn observePair(b: *BranchState, j: usize, v: f64, parent_obj: f64, pair: *const [2]Node) f64 {
+        const f_down = v - @floor(v);
+        const f_up = @ceil(v) - v;
+        const gain_down: f64 = if (pair[0].lp.status == .infeasible)
+            1e6
+        else if (std.math.isFinite(pair[0].lower_bound) and std.math.isFinite(parent_obj))
+            @min(1e12, @max(0, pair[0].lower_bound - parent_obj))
+        else
+            0;
+        const gain_up: f64 = if (pair[1].lp.status == .infeasible)
+            1e6
+        else if (std.math.isFinite(pair[1].lower_bound) and std.math.isFinite(parent_obj))
+            @min(1e12, @max(0, pair[1].lower_bound - parent_obj))
+        else
+            0;
+        if (f_down > 0) {
+            b.down_obs[j] += 1;
+            const unit_d = @min(1e12, gain_down / f_down);
+            b.down_costs[j] = (b.down_costs[j] * @as(f64, @floatFromInt(b.down_obs[j] - 1)) + unit_d) / @as(f64, @floatFromInt(b.down_obs[j]));
+        }
+        if (f_up > 0) {
+            b.up_obs[j] += 1;
+            const unit_u = @min(1e12, gain_up / f_up);
+            b.up_costs[j] = (b.up_costs[j] * @as(f64, @floatFromInt(b.up_obs[j] - 1)) + unit_u) / @as(f64, @floatFromInt(b.up_obs[j]));
+        }
+        return productScore(gain_down, gain_up);
+    }
+};
+
+fn chooseBranchCandidate(node: *const Node, o: Options, bstate: *const BranchState) ?usize {
+    var chosen: ?usize = null;
+    var score: f64 = -1;
+    if (o.branching == .most_fractional) {
+        for (node.lp.x, node.m.variables.items, 0..) |v, b, j| {
+            // Branch only when BOTH integer children strictly shrink the domain.
+            // A tolerance-infeasible LP value just outside a bound would otherwise
+            // regenerate an identical child forever (especially with pseudocosts).
+            if (b.kind == .continuous or v == @round(v) or @floor(v) < b.lower or @ceil(v) > b.upper) continue;
+            const distance = @abs(v - @round(v));
+            const s = distance * bstate.costs[j];
+            if (s > score) {
+                score = s;
+                chosen = j;
+            }
+        }
+        return chosen;
+    }
+    const avg_d = bstate.avgDown();
+    const avg_u = bstate.avgUp();
+    for (node.lp.x, node.m.variables.items, 0..) |v, b, j| {
+        if (b.kind == .continuous or v == @round(v) or @floor(v) < b.lower or @ceil(v) > b.upper) continue;
+        const s = bstate.candidateScore(j, v, avg_d, avg_u);
+        if (s > score) {
+            score = s;
+            chosen = j;
+        }
+    }
+    return chosen;
+}
+
+fn search(original: *const model.Model, o: Options, g: Allocator, queue: *std.ArrayList(Node), x: []f64, incumbent: *f64, bound: *f64, nodes: *usize, serial: *usize, bstate: *BranchState, cuts: *usize, exact_stats: *exact_gmi.Stats, dual_stats: *rational_dual.Stats) !Solution {
     var status: Status = .optimal;
     while (queue.items.len > 0) {
         var best: usize = 0;
@@ -602,20 +784,54 @@ fn search(original: *const model.Model, o: Options, g: Allocator, queue: *std.Ar
         var node = queue.orderedRemove(best);
         defer node.deinit();
         if (node.lp.status == .infeasible) continue;
-        var chosen: ?usize = null;
-        var score: f64 = -1;
-        for (node.lp.x, node.m.variables.items, 0..) |v, b, j| {
-            // Branch only when BOTH integer children strictly shrink the domain.
-            // A tolerance-infeasible LP value just outside a bound would otherwise
-            // regenerate an identical child forever (especially with pseudocosts).
-            if (b.kind == .continuous or v == @round(v) or @floor(v) < b.lower or @ceil(v) > b.upper) continue;
-            const distance = @abs(v - @round(v));
-            const s = distance * costs[j];
-            if (s > score) {
-                score = s;
-                chosen = j;
+
+        // Opt-in bounded subtree node exact-GMI (depth in 1..exact_gmi_node_max_depth).
+        // Cuts are appended ONLY to `node.m`, valid exclusively for this node's subtree
+        // bounds, and NEVER leak to sibling or ancestor nodes or relax original source checks.
+        if (o.exact_gmi and node.depth > 0 and node.depth <= o.exact_gmi_node_max_depth and o.exact_gmi_node_max_rounds > 0 and node.lp.status == .optimal) {
+            if (!closesGap(node.lower_bound, incumbent.*, o.tolerance) and !isIntegral(&node.m, &node.lp)) {
+                for (0..o.exact_gmi_node_max_rounds) |_| {
+                    if (node.lp.status != .optimal or isIntegral(&node.m, &node.lp)) break;
+                    if (nodes.* >= o.max_nodes) {
+                        exact_stats.stopped_budget += 1;
+                        break;
+                    }
+                    if (o.exact_gmi_options.max_time_ns) |budget_ns| {
+                        if (o.exact_gmi_options.clock != null and gmiElapsed(o.exact_gmi_options, bstate.gmi_start) >= budget_ns) {
+                            exact_stats.stopped_budget += 1;
+                            break;
+                        }
+                    }
+                    const remaining = o.exact_gmi_options.max_total_cuts -| exact_stats.admitted;
+                    const limit = @min(o.exact_gmi_options.max_cuts_per_round, remaining);
+                    if (limit == 0) {
+                        exact_stats.stopped_budget += 1;
+                        break;
+                    }
+                    exact_stats.rounds += 1;
+                    exact_stats.node_rounds += 1;
+                    const added = try exact_gmi.separate(&node.m, &node.lp, limit, o.exact_gmi_options, exact_stats);
+                    if (added == 0) break;
+                    exact_stats.node_admitted += added;
+                    cuts.* += added;
+                    const fresh = try solveRelaxation(&node.m, .{ .tolerance = node.relax_tolerance }, null);
+                    node.lp.deinit();
+                    node.lp = fresh;
+                    nodes.* += 1;
+                    if (node.lp.status == .infeasible) {
+                        _ = try relaxationBoundForNode(&node.m, &node.lp, o, dual_stats);
+                        break;
+                    }
+                    if (node.lp.status != .optimal) break;
+                    const tightened_bound = try relaxationBoundForNode(&node.m, &node.lp, o, dual_stats);
+                    node.lower_bound = @max(node.lower_bound, tightened_bound);
+                    if (closesGap(node.lower_bound, incumbent.*, o.tolerance)) break;
+                }
             }
+            if (node.lp.status == .infeasible) continue;
         }
+
+        var chosen = chooseBranchCandidate(&node, o, bstate);
         if (node.lp.status == .unbounded) {
             if (chosen == null) {
                 if (!feasible(original, node.lp.x, 0, true) or !node.lp.verify(0)) return error.UnboundedIntegerRelaxationUnsupported;
@@ -717,37 +933,88 @@ fn search(original: *const model.Model, o: Options, g: Allocator, queue: *std.Ar
         nodes.* += 2;
         serial.* += 2;
         const parent_obj = node.lower_bound;
-        var bestscore: f64 = -1;
-        var candidates: usize = 0;
-        for (node.lp.x, node.m.variables.items, 0..) |v, b, j| {
-            const distance = @abs(v - @round(v));
-            if (b.kind == .continuous or distance == 0 or @floor(v) < b.lower or @ceil(v) > b.upper or observations[j] >= o.reliability or candidates >= o.strong_candidates) continue;
-            const same = j == chosen.?;
-            if (!same and (nodes.* >= o.max_nodes or o.max_nodes - nodes.* < 2)) break;
-            candidates += 1;
-            var trial: [2]Node = undefined;
-            if (!same) {
-                trial = try children(&node, j, o, serial.*, dual_stats);
-                nodes.* += 2;
-                serial.* += 2;
-            }
-            const tested = if (same) &pair else &trial;
-            var gain: f64 = 1e30;
-            for (tested) |n| {
-                const improvement = if (n.lp.status == .infeasible) @as(f64, 1e20) else if (std.math.isFinite(n.lower_bound) and std.math.isFinite(parent_obj)) @max(0, n.lower_bound - parent_obj) else 0;
-                gain = @min(gain, improvement);
-            }
-            observations[j] += 1;
-            const update = @min(1e30, gain / distance);
-            costs[j] = (costs[j] * @as(f64, @floatFromInt(observations[j] - 1)) + update) / @as(f64, @floatFromInt(observations[j]));
-            if (gain > bestscore) {
-                bestscore = gain;
-                if (!same) {
-                    for (&pair) |*n| n.deinit();
-                    pair = trial;
-                    chosen = j;
+        switch (o.branching) {
+            .most_fractional => {
+                var bestscore: f64 = -1;
+                var candidates: usize = 0;
+                for (node.lp.x, node.m.variables.items, 0..) |v, b, j| {
+                    const distance = @abs(v - @round(v));
+                    if (b.kind == .continuous or distance == 0 or @floor(v) < b.lower or @ceil(v) > b.upper or bstate.observations[j] >= o.reliability or candidates >= o.strong_candidates) continue;
+                    const same = j == chosen.?;
+                    if (!same and (nodes.* >= o.max_nodes or o.max_nodes - nodes.* < 2)) break;
+                    candidates += 1;
+                    var trial: [2]Node = undefined;
+                    if (!same) {
+                        trial = try children(&node, j, o, serial.*, dual_stats);
+                        nodes.* += 2;
+                        serial.* += 2;
+                    }
+                    const tested = if (same) &pair else &trial;
+                    var gain: f64 = 1e30;
+                    for (tested) |n| {
+                        const improvement = if (n.lp.status == .infeasible) @as(f64, 1e20) else if (std.math.isFinite(n.lower_bound) and std.math.isFinite(parent_obj)) @max(0, n.lower_bound - parent_obj) else 0;
+                        gain = @min(gain, improvement);
+                    }
+                    bstate.observations[j] += 1;
+                    const update = @min(1e30, gain / distance);
+                    bstate.costs[j] = (bstate.costs[j] * @as(f64, @floatFromInt(bstate.observations[j] - 1)) + update) / @as(f64, @floatFromInt(bstate.observations[j]));
+                    if (gain > bestscore) {
+                        bestscore = gain;
+                        if (!same) {
+                            for (&pair) |*n| n.deinit();
+                            pair = trial;
+                            chosen = j;
+                        }
+                    } else if (!same) for (&trial) |*n| n.deinit();
                 }
-            } else if (!same) for (&trial) |*n| n.deinit();
+            },
+            .pseudocost => {
+                _ = bstate.observePair(chosen.?, node.lp.x[chosen.?], parent_obj, &pair);
+            },
+            .reliability => {
+                var bestscore = bstate.observePair(chosen.?, node.lp.x[chosen.?], parent_obj, &pair);
+                const chosen_initial = chosen.?;
+                if (@min(bstate.down_obs[chosen_initial], bstate.up_obs[chosen_initial]) < o.reliability and o.strong_candidates > 0) {
+                    var probes: usize = 1; // `chosen_initial` is already evaluated in `pair`.
+                    const avg_d = bstate.avgDown();
+                    const avg_u = bstate.avgUp();
+                    // Select up to `o.strong_candidates - 1` additional unreliable fractional variables
+                    // ordered deterministically by descending pseudocost product score (ties by lowest index).
+                    const tried = try g.alloc(bool, node.lp.x.len);
+                    defer g.free(tried);
+                    @memset(tried, false);
+                    tried[chosen_initial] = true;
+                    while (probes < o.strong_candidates) {
+                        if (nodes.* >= o.max_nodes or o.max_nodes - nodes.* < 2) break;
+                        var next_j: ?usize = null;
+                        var next_est: f64 = -1;
+                        for (node.lp.x, node.m.variables.items, 0..) |v, b, j| {
+                            if (tried[j] or b.kind == .continuous or v == @round(v) or @floor(v) < b.lower or @ceil(v) > b.upper) continue;
+                            if (@min(bstate.down_obs[j], bstate.up_obs[j]) >= o.reliability) continue;
+                            const est = bstate.candidateScore(j, v, avg_d, avg_u);
+                            if (est > next_est) {
+                                next_est = est;
+                                next_j = j;
+                            }
+                        }
+                        const j = next_j orelse break;
+                        tried[j] = true;
+                        probes += 1;
+                        var trial = try children(&node, j, o, serial.*, dual_stats);
+                        nodes.* += 2;
+                        serial.* += 2;
+                        const prod_score = bstate.observePair(j, node.lp.x[j], parent_obj, &trial);
+                        if (prod_score > bestscore) {
+                            bestscore = prod_score;
+                            for (&pair) |*n| n.deinit();
+                            pair = trial;
+                            chosen = j;
+                        } else {
+                            for (&trial) |*n| n.deinit();
+                        }
+                    }
+                }
+            },
         }
         try queue.ensureUnusedCapacity(g, 2);
         for (pair) |n| queue.appendAssumeCapacity(n);
@@ -759,7 +1026,7 @@ fn search(original: *const model.Model, o: Options, g: Allocator, queue: *std.Ar
         bound.* = @min(bound.*, incumbent.*);
         for (queue.items) |n| bound.* = @min(bound.*, n.lower_bound);
     }
-    return .{ .allocator = g, .status = status, .x = x, .objective = incumbent.*, .best_bound = bound.*, .nodes = nodes.*, .cuts = cuts };
+    return .{ .allocator = g, .status = status, .x = x, .objective = incumbent.*, .best_bound = bound.*, .nodes = nodes.*, .cuts = cuts.* };
 }
 /// General cyclic e-graph extraction: active eclasses, exactly one selected enode,
 /// child closure, and big-M topological levels prohibit every selected cycle.

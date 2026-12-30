@@ -18,6 +18,8 @@ pub const Clock = struct { context: *anyopaque, now: *const fn (*anyopaque) i128
 pub const Options = struct { max_structural: usize = 128, clock: ?Clock = null, max_cuts_per_round: usize = 8, max_total_cuts: usize = 64, max_time_ns: ?u64 = null };
 pub const Stats = struct {
     rounds: usize = 0,
+    node_rounds: usize = 0,
+    node_admitted: usize = 0,
     stopped_budget: usize = 0,
     attempted: usize = 0,
     recovered: usize = 0,
@@ -327,11 +329,11 @@ pub fn compile(c: *const Context, target: usize, options: Options, stats: *Stats
     stats.attempted += 1;
     var start = stamp(options);
     var row = rb.recover(c.allocator, c.exact.problem, c.basis, target, .{ .max_structural = options.max_structural }) catch |err| {
-        stats.recovery_ns += elapsed(options, start);
+        stats.recovery_ns +|= elapsed(options, start);
         return err;
     };
     errdefer row.deinit();
-    stats.recovery_ns += elapsed(options, start);
+    stats.recovery_ns +|= elapsed(options, start);
     stats.recovered += 1;
     stats.max_structural = @max(stats.max_structural, row.reduced_dimension);
     for (row.lambda) |v| note(stats, v);
@@ -339,10 +341,10 @@ pub fn compile(c: *const Context, target: usize, options: Options, stats: *Stats
     note(stats, row.projection.rhs);
     start = stamp(options);
     var proof = derive(c, row) catch |err| {
-        stats.derive_ns += elapsed(options, start);
+        stats.derive_ns +|= elapsed(options, start);
         return err;
     };
-    stats.derive_ns += elapsed(options, start);
+    stats.derive_ns +|= elapsed(options, start);
     stats.compiled += 1;
     stats.max_scale_bits = @max(stats.max_scale_bits, proof.lcm_bits);
     for (proof.gamma) |v| note(stats, v);
@@ -363,7 +365,9 @@ fn rejected(stats: *Stats, err: anyerror) bool {
     }
     return true;
 }
-/// ROOT-only caller: batch proofs reference this frozen pre-admission context.
+/// Batch separator for root or owned subtree node models: batch proofs
+/// reference this frozen pre-admission context (so subtree node cuts are valid
+/// for that node's subtree bounds only and never mutate sibling subtrees).
 /// The caller must invoke again with a fresh LP after rows/bounds change.
 /// Admission is atomic: stage owned, verified rows; perform all clock/allocation
 /// callbacks; compare the live source to that context; then append without any
@@ -373,12 +377,12 @@ fn rejected(stats: *Stats, err: anyerror) bool {
 pub fn separate(m: *model.Model, lp: *const model.LpSolution, limit: usize, options: Options, stats: *Stats) !usize {
     const start = stamp(options);
     var c = context(m.allocator, m, lp) catch |err| {
-        stats.context_ns += elapsed(options, start);
+        stats.context_ns +|= elapsed(options, start);
         if (rejected(stats, err)) return 0;
         return err;
     };
     defer c.deinit();
-    stats.context_ns += elapsed(options, start);
+    stats.context_ns +|= elapsed(options, start);
     stats.peak_payload_bytes = @max(stats.peak_payload_bytes, c.payload());
     var pending: std.ArrayList(model.Row) = .empty;
     defer {
@@ -403,7 +407,7 @@ pub fn separate(m: *model.Model, lp: *const model.LpSolution, limit: usize, opti
         stats.peak_payload_bytes = @max(stats.peak_payload_bytes, c.payload() + proof.payload() + pending_bytes + pending.capacity * @sizeOf(model.Row));
         const verify_start = stamp(options);
         if (!try proof.verify(&c, &c.source)) return error.InvalidProof;
-        stats.verify_ns += elapsed(options, verify_start);
+        stats.verify_ns +|= elapsed(options, verify_start);
         var violation = cert.Sum{};
         for (proof.terms) |t| violation.add(t.coefficient, lp.x[t.variable]);
         violation.add(-proof.lower, 1);

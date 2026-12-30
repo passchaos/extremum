@@ -93,8 +93,8 @@ Inputs must remain authoritative and immutable when used for verification.
 
 Exact input provenance still matters. Replaying an exact row of already rounded
 canonical data is not proof of equivalence to an original source model. The
-separate opt-in modules `extremum.exact_gmi` (v0.1.3+) and `extremum.rational_dual`
-(v0.1.4+) build on this foundation to establish source/canonical equivalence,
+separate opt-in modules `extremum.exact_gmi` (v0.1.3+), `extremum.rational_dual`
+(v0.1.4+), and `extremum.rational_presolve` (v0.1.5+) build on this foundation to establish source/canonical equivalence,
 integrality assumptions, exact stored cuts, outward-rounded source dual bounds,
 and exact Farkas infeasibility certificates. None of that source-level
 integration is performed inside `rational_basis` itself, and no general MILP

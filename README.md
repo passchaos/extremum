@@ -1,4 +1,4 @@
-# extremum 0.1.4
+# extremum 0.1.5
 
 **MILP safety erratum:** do not rely on v0.1.0 (`6fa047f`) MILP results.
 Independent adversarial review found an invalid cover cut from rounded sums,
@@ -204,6 +204,57 @@ vs `371.551 ms`; `Sched4`: `22.719 ms` off -> `26.808 ms` exact dual, `31.195 ms
 See [`docs/rational_dual.md`](docs/rational_dual.md) and
 [`bench/V014_VERIFICATION.md`](bench/V014_VERIFICATION.md).
 
+## Checked exact-rational FBBT presolve, branching rules & subtree node GMI (v0.1.5)
+
+`extremum.rational_presolve` adds checked `i128` iterative feasibility-based
+bound tightening (FBBT) directly over linear `Model` instances:
+
+- Integer/binary bounds tighten strictly inward (`ceilInt` / `floorInt` +
+  `[0, 1]` intersection for `.binary`), while continuous bounds tighten strictly
+  outward (`bounds().lower` / `bounds().upper`) so **zero** feasible points in
+  `P` or `P_I` are ever excluded.
+- Exact cross-multiplied (`i256`) bound contradictions (`lo > hi`) certify
+  infeasibility early (attaching a replayable `rational_dual.FarkasCertificate`
+  whenever representable in `i128`), while `i128` overflows or unrepresentable
+  dyadics skip cleanly (`overflow_skips`) without corrupting proved bounds.
+- Every call snapshots `Model` before `Clock.now` callbacks, verifies
+  `matches(m)` after the final callback (`error.SourceMutated`), and rolls back
+  with zero mutation on OOM in `tightenInPlace`.
+
+`milp.Options` adds three backwards-compatible, default-unchanged capabilities
+(default mode remains **100% bit-for-bit identical** to published v0.1.4
+`750efdca`):
+
+- `exact_presolve: bool = false`: runs checked exact-rational FBBT at the MILP
+  root (certifying early infeasibility in `0` relaxation nodes or tightening
+  root bounds before cover/LP/cut passes).
+- `branching: milp.BranchingRule = .most_fractional`: adds deterministic
+  directional `.pseudocost` and `.reliability` product-score branching with
+  lowest-index tie-breaking and identical `threads = 1` / `threads = 4` outputs.
+- `exact_gmi_node_max_depth: usize = 0` (`exact_gmi_node_max_rounds: usize = 1`):
+  when `exact_gmi = true` and `exact_gmi_node_max_depth > 0`, separates bounded
+  exact-GMI cuts on `node.m` up to `exact_gmi_node_max_depth`, strictly isolated
+  to that node's subtree without ever leaking into sibling subtrees or weakening
+  zero-tolerance source feasibility.
+
+```sh
+$ZIG build example-rational-presolve -Doptimize=ReleaseSafe
+$ZIG build bench-v015 -Doptimize=ReleaseFast
+```
+
+On the 4–16-task binary DAG-scheduling MILPs (`DagSched4`..`DagSched16`),
+`exact_presolve = true` tightens `24..150` bounds and speeds up `DagSched12` by
+**4.30x** (`260.758 -> 60.592 ms`, `221 -> 55` nodes) and `DagSched16` by
+**3.80x** (`874.200 -> 229.768 ms`, `377 -> 147` nodes), while `.pseudocost` /
+`.reliability` speed up `DagSched16` by **8.66x / 6.29x** (`377 -> 23 / 43`
+nodes) and `K8` (without exact GMI) by **2.19x / 1.76x** (`91 -> 23 / 39`
+nodes). Honest disclosure: `exact_presolve` is neutral (`+0.17..+0.66 ms`) on
+`K8` and `Sched4` where big-M constraints prevent FBBT propagation, and subtree
+`exact_gmi_node_max_depth = 2` can be slower when node cuts enlarge LPs without
+pruning (`Sched4 nodeGMI(d=2)`: `22.809 -> 60.228 ms`). See
+[`docs/rational_presolve.md`](docs/rational_presolve.md) and
+[`bench/V015_VERIFICATION.md`](bench/V015_VERIFICATION.md).
+
 ## Modules and implemented algorithms
 
 | Module | v0.1 implementation |
@@ -211,11 +262,12 @@ See [`docs/rational_dual.md`](docs/rational_dual.md) and
 | `sparse.zig` | CSC/CSR, coalesced triplets, linear-time transpose, SpMV, contiguous column/row slices; threshold Markowitz LU; product-form rank-one eta updates and automatic refactor; exact minimum-degree symbolic ordering and sparse-factor LDLᵀ |
 | `simplex.zig`, `revised.zig` | Default two-phase sparse revised primal simplex; warm revised dual reoptimization; Devex reference-weight updates, optional recomputed primal steepest-edge pricing, Harris feasibility window, Bland mode/tie breaking; dense dictionary reference/fallback and snapshots |
 | `presolve.zig` | Conservative FBBT/singleton propagation, integer bound rounding, fixed-variable substitution, constant redundant-row removal, isolated-column diagnostics, primal and row-provenance reconstruction |
+| `rational_presolve.zig` | Opt-in checked-i128 exact-rational FBBT bound tightening (inward exact integer ceil/floor, outward binary64 continuous bounds, exact Farkas infeasibility attachment) |
 | `certificate.zig` | Standalone LP numerical verification and allocation-free checked i128 rational Farkas, optimality, and primal-ray proof verification |
 | `rational_basis.zig` | Standalone checked-i128 dense/CSR reduced structural-basis recovery, owned projections, exact identity replay and outward binary64 enclosure |
-| `exact_gmi.zig` | Opt-in source-bound root GMI compiler, bounded multi-round root loop, exact primitive stored rows, full proof replay, atomic batch admission |
+| `exact_gmi.zig` | Opt-in source-bound root & bounded-subtree exact GMI compiler, multi-round cut loop, exact primitive stored rows, full proof replay, atomic batch admission |
 | `rational_dual.zig` | Opt-in checked-i128 exact LP dual lower bounds (min/max outward rounding) and exact source Farkas infeasibility certification |
-| `milp.zig` | Best-bound or depth-diving queue, reliability/strong probing and pseudocosts, warm child solves, root GMI/MIR/binary-cover separation, rounding/continuous repair, L1 feasibility pump, LP diving, deterministic sibling parallelism |
+| `milp.zig` | Best-bound or depth-diving queue, deterministic most-fractional/pseudocost/reliability branching, warm child solves, root/subtree GMI/MIR/binary-cover separation, rounding/continuous repair, L1 feasibility pump, LP diving, deterministic sibling parallelism |
 | `curvature.zig` | Original-Hessian PSD certification: outward-rounded diagonal dominance or exact dyadic, arbitrary-precision Bareiss elimination; no regularization/sign tolerance |
 | `qp.zig` | Cached sparse-factor ADMM, adaptive rho, column equilibration, QP active-KKT polish, full Euclidean 3D Coulomb cone projection and coupled multi-contact SOCP |
 | `model.zig`, `mps.zig`, `cli.zig` | Owned ergonomic model, MPS/linear CPLEX LP parsing, standalone file-solving CLI |
@@ -363,10 +415,11 @@ independent validation. Quadratic/conic models use the Zig builder.
 
 ## Validation
 
-The v0.1.4 solver passes **131/131 tests in Debug, ReleaseSafe and
+The v0.1.5 solver passes **145/145 tests in Debug, ReleaseSafe and
 ReleaseFast**, including exercised exhaustive OOM paths and 12-class `Clock.now`
-source-mutation controls (see [`bench/V014_VERIFICATION.md`](bench/V014_VERIFICATION.md)
-for the 200-model Python `fractions.Fraction` oracle and paired v0.1.3 comparison).
+source-mutation controls (see [`bench/V015_VERIFICATION.md`](bench/V015_VERIFICATION.md)
+for the 120-model Python `fractions.Fraction` oracle and paired v0.1.4 comparison,
+and [`bench/V014_VERIFICATION.md`](bench/V014_VERIFICATION.md) for historical v0.1.4 records).
 Historical v0.1.3 corpus records (`113/113` tests) are retained in
 [`bench/EXACT_GMI_VERIFICATION.md`](bench/EXACT_GMI_VERIFICATION.md). Independent rational
 oracles check full basis equations, GMI coefficients and source integer-fiber

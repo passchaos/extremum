@@ -1,4 +1,4 @@
-# Opt-in Exact Root GMI (`extremum.exact_gmi`, v0.1.3 / v0.1.4 multi-round)
+# Opt-in Exact Root & Bounded Subtree Node GMI (`extremum.exact_gmi`, v0.1.3–v0.1.5)
 
 `extremum.exact_gmi` compiles checked rational root Gomory mixed-integer (GMI)
 cuts from a verified root LP basis and admits only exact, source-verified
@@ -117,10 +117,29 @@ budget stops, and `Stats.peak_payload_bytes` accounts for staged rows
 (`pending_bytes + pending.capacity * @sizeOf(model.Row)`) even when a later
 proof hits `no_violation`.
 
+## Bounded Subtree Node Separation (v0.1.5)
+
+`milp.Options.exact_gmi_node_max_depth` (default `0` = root-only, preserving
+exact v0.1.4 behavior) and `milp.Options.exact_gmi_node_max_rounds` (default `1`)
+allow opt-in exact GMI cut generation at branch-and-bound nodes with
+`1 <= depth <= exact_gmi_node_max_depth` when `exact_gmi = true`.
+
+- **Subtree isolation**: `exact_gmi.separate` is invoked exclusively on the
+  popped node's owned `node.m` model against `node.lp`. Admitted cuts are valid
+  for `node.m`'s subtree variable bounds (inherited by `node`'s descendants via
+  `clone`) and **never** mutate `original`, ancestor models, or sibling
+  subtrees in `queue`.
+- **Soundness & budgets**: every incumbent continues to pass zero-tolerance
+  source feasibility (`milp.feasible(original, candidate, 0, true)`) and outward
+  objective rounding against `original`. Node separation shares the global
+  `exact_gmi.Options` cut (`max_total_cuts`, `max_cuts_per_round`), time
+  (`max_time_ns`), and node (`max_nodes`) budgets, recording node-specific
+  separation passes in `Stats.node_rounds` and `Stats.node_admitted`.
+
 ## Known Limitations
 
-- Root-only separation; node-level cut pools and tree-wide exact MILP proof
-  traces are not implemented.
+- Subtree cuts are local to each node's cloned `Model`; global lifted cut pools
+  and tree-wide exact MILP proof traces are not implemented.
 - Checked `i128` arithmetic may fail closed with `error.Overflow` on valid
   higher-precision instances; `max_structural = 128` bounds reduced-basis
   recovery dimension.

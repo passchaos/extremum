@@ -46,7 +46,7 @@ pub fn main() !void {
     try require(try max_cert.verify(&max_m));
     try require(try max_cert.exact_bound.eql(try R.init(-1, 3)));
     try require(try max_cert.source_exact_bound.eql(try R.init(1, 3)));
-    try require(max_cert.source_bound > 1.0 / 3.0 or max_cert.source_bound >= 0.3333333333333333);
+    try require(max_cert.source_bound > 1.0 / 3.0);
 
     // 3. Exact rational Farkas infeasibility certificate (equality contradiction on free vars).
     var inf_m = ex.Model.init(a);

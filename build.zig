@@ -29,4 +29,10 @@ pub fn build(b: *std.Build) void {
     const run_v014 = b.addRunArtifact(v014_bench);
     if (b.args) |args| run_v014.addArgs(args);
     b.step("bench-v014", "Measure v0.1.4 exact dual bound and multi-round root GMI").dependOn(&run_v014.step);
+    const presolve_example = b.addExecutable(.{ .name = "extremum-rational-presolve-example", .root_module = b.createModule(.{ .root_source_file = b.path("examples/rational_presolve.zig"), .target = target, .optimize = optimize, .imports = &.{.{ .name = "extremum", .module = mod }} }) });
+    b.step("example-rational-presolve", "Run an ordinary public extremum.rational_presolve consumer").dependOn(&b.addRunArtifact(presolve_example).step);
+    const v015_bench = b.addExecutable(.{ .name = "extremum-v015-bench", .root_module = b.createModule(.{ .root_source_file = b.path("bench/v015.zig"), .target = target, .optimize = optimize, .imports = &.{.{ .name = "extremum", .module = mod }} }) });
+    const run_v015 = b.addRunArtifact(v015_bench);
+    if (b.args) |args| run_v015.addArgs(args);
+    b.step("bench-v015", "Measure v0.1.5 exact rational presolve, branching rules, and subtree node GMI").dependOn(&run_v015.step);
 }

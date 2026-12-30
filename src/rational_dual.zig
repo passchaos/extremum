@@ -83,7 +83,7 @@ fn noteFailure(stats: ?*Stats, err: anyerror) void {
 
 fn recordElapsed(stats: ?*Stats, options: Options, start: i128) void {
     const dt = elapsed(options, start);
-    if (stats) |s| s.certify_ns += dt;
+    if (stats) |s| s.certify_ns +|= dt;
 }
 
 fn failWithClock(stats: ?*Stats, options: Options, start: i128, err: anyerror) void {
@@ -765,10 +765,9 @@ fn buildDualBound(
         .source_bound = source_bound,
         .reduced_dimension = reduced_dimension,
     };
+    if (!try result.verify(source)) return error.InvalidCertificate;
     source.* = model.Model.init(g);
     moved = true;
-    errdefer result.deinit();
-    if (!try result.verify(&result.source)) return error.InvalidCertificate;
     return result;
 }
 
@@ -840,10 +839,9 @@ fn buildLinearFarkas(
         .contradiction_upper = enc.upper,
         .reduced_dimension = reduced_dimension,
     };
+    if (!try result.verify(source)) return error.InvalidCertificate;
     source.* = model.Model.init(g);
     moved = true;
-    errdefer result.deinit();
-    if (!try result.verify(&result.source)) return error.InvalidCertificate;
     return result;
 }
 
@@ -880,10 +878,9 @@ fn findBoundInfeasibility(
                 .contradiction = diff,
                 .contradiction_upper = enc.upper,
             };
+            if (!try cert.verify(source)) return error.InvalidCertificate;
             source.* = model.Model.init(g);
             moved = true;
-            errdefer cert.deinit();
-            if (!try cert.verify(&cert.source)) return error.InvalidCertificate;
             return cert;
         }
     }
@@ -910,10 +907,9 @@ fn findBoundInfeasibility(
                 .contradiction = diff,
                 .contradiction_upper = enc.upper,
             };
+            if (!try cert.verify(source)) return error.InvalidCertificate;
             source.* = model.Model.init(g);
             moved = true;
-            errdefer cert.deinit();
-            if (!try cert.verify(&cert.source)) return error.InvalidCertificate;
             return cert;
         }
     }
