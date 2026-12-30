@@ -1,7 +1,9 @@
 //! Pure Zig 0.16 mathematical programming module, zero external dependencies.
-pub const version = "0.1.1";
+pub const version = "0.1.2";
 pub const sparse = @import("sparse.zig");
 pub const certificate = @import("certificate.zig");
+/// Checked exact row identities; not an integrated MILP proof layer.
+pub const rational_basis = @import("rational_basis.zig");
 pub const simplex = @import("simplex.zig");
 pub const model = @import("model.zig");
 pub const presolve = @import("presolve.zig");
@@ -12,4 +14,5 @@ pub const mps = @import("mps.zig");
 pub const Model = model.Model;
 test {
     _ = @import("tests.zig");
+    _ = @import("rational_basis_test.zig");
 }

@@ -1,4 +1,4 @@
-# extremum 0.1.1
+# extremum 0.1.2
 
 **MILP safety erratum:** do not rely on v0.1.0 (`6fa047f`) MILP results.
 Independent adversarial review found an invalid cover cut from rounded sums,
@@ -89,6 +89,33 @@ fail with `UncertifiedSolution` rather than return an unverified claimed status.
 are implicit in its sign. Reconstruct an original recession direction with
 `solution.canonical.reconstruct(allocator, solution.proof.ray, true)`.
 
+## Standalone exact-rational row API (v0.1.2)
+
+`extremum.rational_basis` is a public, std-only checked-i128 foundation for
+`A x + s = b`, with structural columns `0..n` and identity slack `n+i`.
+It supports dense/CSR authoritative inputs, exact represented-dyadic conversion,
+reduced structural-basis recovery, owned row projections and independent identity
+replay. Non-dyadic values such as `1/9` have tight outward binary64 bounds;
+`toF64Exact` rejects them rather than silently rounding.
+
+```sh
+$ZIG build example-rational-basis -Doptimize=ReleaseSafe
+$ZIG build bench-rational-basis -Doptimize=ReleaseFast
+```
+
+The ordinary consumer in `examples/rational_basis.zig` imports only `extremum`,
+checks `lambda=(1,-1/9)`, RHS `2/9`, a nonbasic coefficient `19/9`, and the replay.
+See [`docs/rational_basis.md`](docs/rational_basis.md) for ownership/conventions and
+[`bench/RATIONAL_BASIS_VERIFICATION.md`](bench/RATIONAL_BASIS_VERIFICATION.md) for
+independent validation and payload formulas.
+
+**This release does not integrate rational recovery into MILP.** Solver
+algorithms and acceptance remain unchanged from corrective v0.1.1. Row replay
+proves the supplied identity, not feasibility, integrality, source equivalence,
+a full inverse for an arbitrary forged row, cut validity, or a branch-and-cut
+trace. Checked arithmetic may reject a representable result after intermediate
+overflow; `max_structural=128` is not a total-memory/completeness guarantee.
+
 ## Modules and implemented algorithms
 
 | Module | v0.1 implementation |
@@ -97,6 +124,7 @@ are implicit in its sign. Reconstruct an original recession direction with
 | `simplex.zig`, `revised.zig` | Default two-phase sparse revised primal simplex; warm revised dual reoptimization; Devex reference-weight updates, optional recomputed primal steepest-edge pricing, Harris feasibility window, Bland mode/tie breaking; dense dictionary reference/fallback and snapshots |
 | `presolve.zig` | Conservative FBBT/singleton propagation, integer bound rounding, fixed-variable substitution, constant redundant-row removal, isolated-column diagnostics, primal and row-provenance reconstruction |
 | `certificate.zig` | Standalone LP numerical verification and allocation-free checked i128 rational Farkas, optimality, and primal-ray proof verification |
+| `rational_basis.zig` | Standalone checked-i128 dense/CSR reduced structural-basis recovery, owned projections, exact identity replay and outward binary64 enclosure; not yet integrated into MILP |
 | `milp.zig` | Best-bound or depth-diving queue, reliability/strong probing and pseudocosts, warm child solves, root GMI/MIR/binary-cover separation, rounding/continuous repair, L1 feasibility pump, LP diving, deterministic sibling parallelism |
 | `curvature.zig` | Original-Hessian PSD certification: outward-rounded diagonal dominance or exact dyadic, arbitrary-precision Bareiss elimination; no regularization/sign tolerance |
 | `qp.zig` | Cached sparse-factor ADMM, adaptive rho, column equilibration, QP active-KKT polish, full Euclidean 3D Coulomb cone projection and coupled multi-contact SOCP |
@@ -130,7 +158,7 @@ identity, while MIR uses the original canonical rows. Coefficients/RHS are weake
 outward and every nonzero coefficient is retained. Approximate unverified tableau
 rows are skipped, not certified. This can materially increase solve time; current
 K8 and scheduling benchmarks admit zero mixed cuts. Exact rational basis recovery
-is future work, not implemented by this release.
+is now available as a standalone public API, but is not used by this MILP path.
 
 Unbounded MILP results require an exact integer-feasible source base and verified
 integer ray; fractional LP bases are branched instead. General rational-ray scaling
@@ -156,7 +184,7 @@ actual branching tests and the no-cut cyclic-DAG benchmark. Queue/probing/prunin
 order is serial and deterministic. `threads>1` currently enables **two concurrent
 sibling relaxation workers**, not a four-worker work-stealing search. A
 thread-safe allocator is required when parallelism is enabled. `nodes` counts
-relaxation evaluations, including discarded strong probes. Node limits are soft
+relaxation evaluations, including discarded strong probes. Node limits are hard
 relaxation budgets and return `node_limit`, not a false optimal result.
 
 ### QP curvature guarantee
@@ -244,8 +272,9 @@ independent validation. Quadratic/conic models use the Zig builder.
 
 ## Validation
 
-Latest parent verification: **72/72 Debug tests and 72/72 ReleaseSafe tests pass**,
-including the exercised exhaustive OOM paths, with no reported leaks. The
+Latest parent verification: **89/89 tests pass in Debug, ReleaseSafe and ReleaseFast**:
+the unchanged 72 solver tests and 17 standalone rational-basis tests include the
+exercised exhaustive OOM paths, with no reported leaks. The
 ReleaseSafe installed CLI passes version, optimal MPS/MILP, infeasible, and
 unbounded smoke checks. Formatting, `git diff --check`, certificate line count,
 and ReleaseFast benchmark assertions all pass.

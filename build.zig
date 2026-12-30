@@ -12,4 +12,9 @@ pub fn build(b: *std.Build) void {
     const run = b.addRunArtifact(bench);
     if (b.args) |args| run.addArgs(args);
     b.step("bench", "Measure deterministic solver benchmarks").dependOn(&run.step);
+    const basis_mod = b.createModule(.{ .root_source_file = b.path("src/rational_basis.zig"), .target = target, .optimize = optimize });
+    const basis_bench = b.addExecutable(.{ .name = "extremum-rational-basis-bench", .root_module = b.createModule(.{ .root_source_file = b.path("bench/rational_basis.zig"), .target = target, .optimize = optimize, .imports = &.{.{ .name = "rational_basis", .module = basis_mod }} }) });
+    b.step("bench-rational-basis", "Measure standalone exact row recovery payload and time").dependOn(&b.addRunArtifact(basis_bench).step);
+    const basis_example = b.addExecutable(.{ .name = "extremum-rational-basis-example", .root_module = b.createModule(.{ .root_source_file = b.path("examples/rational_basis.zig"), .target = target, .optimize = optimize, .imports = &.{.{ .name = "extremum", .module = mod }} }) });
+    b.step("example-rational-basis", "Run an ordinary public extremum.rational_basis consumer").dependOn(&b.addRunArtifact(basis_example).step);
 }
