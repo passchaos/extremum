@@ -1057,3 +1057,210 @@ test "an unbounded certificate cannot relax feasibility of its base point" {
     const p = ex.certificate.Problem{ .n = 1, .m = 1, .a = &.{0}, .b = &.{-1e-8}, .c = &.{-1} };
     try std.testing.expect(!ex.certificate.unbounded(p, &.{0}, &.{1}, 1e-7));
 }
+
+test "MILP audited exact cover boundary does not cut off the optimum" {
+    var m = ex.Model.init(g);
+    defer m.deinit();
+    _ = try m.addBinary(0);
+    m.variables.items[0].lower = 1;
+    for (0..2) |_| _ = try m.addBinary(-1);
+    _ = try m.addConstraint(&.{ .{ .variable = 0, .coefficient = 1e16 }, .{ .variable = 1, .coefficient = 3 }, .{ .variable = 2, .coefficient = 3 } }, -ex.model.inf, 10000000000000006);
+    for ([_]bool{ false, true }) |cuts| for ([_]usize{ 1, 4 }) |threads| {
+        var s = try m.solveMilp(.{ .cuts = cuts, .threads = threads, .pump_iterations = 0, .strong_candidates = 0 });
+        defer s.deinit();
+        try std.testing.expectEqual(.optimal, s.status);
+        try std.testing.expectEqual(@as(f64, -2), s.objective);
+        try std.testing.expectEqual(@as(f64, -2), s.best_bound);
+        try std.testing.expectEqual(@as(usize, 0), s.cuts);
+        try std.testing.expect(ex.milp.feasible(&m, s.x, 0, true));
+    };
+}
+
+test "MILP feasibility uses exact rows and exact integer membership" {
+    var m = ex.Model.init(g);
+    defer m.deinit();
+    for (0..3) |_| _ = try m.addBinary(0);
+    _ = try m.addConstraint(&.{ .{ .variable = 0, .coefficient = 1e16 }, .{ .variable = 1, .coefficient = 3 }, .{ .variable = 2, .coefficient = 3 } }, -ex.model.inf, 10000000000000006);
+    try std.testing.expect(ex.milp.feasible(&m, &.{ 1, 1, 1 }, 0, true));
+    m.constraints.items[0].upper = 10000000000000004;
+    try std.testing.expect(!ex.milp.feasible(&m, &.{ 1, 1, 1 }, 1e-7, true));
+    try std.testing.expect(!ex.milp.feasible(&m, &.{ 0x1p-27, 0, 0 }, 1e-7, true));
+    try std.testing.expect(!ex.milp.feasible(&m, &.{ 0, 0, 0 }, std.math.nan(f64), true));
+    try std.testing.expect(!ex.milp.feasible(&m, &.{ 0, 0, 0 }, -1, true));
+    var binary = ex.Model.init(g);
+    defer binary.deinit();
+    _ = try binary.addBinary(-1);
+    binary.variables.items[0].upper = 2;
+    try std.testing.expect(!ex.milp.feasible(&binary, &.{2}, 0, true));
+    var s = try binary.solveMilp(.{ .cuts = false });
+    defer s.deinit();
+    try std.testing.expectEqual(.optimal, s.status);
+    try std.testing.expectEqual(@as(f64, 1), s.x[0]);
+}
+
+test "MILP overflow cancellation never makes an infeasible integer point pass" {
+    var m = ex.Model.init(g);
+    defer m.deinit();
+    _ = try m.addInteger(2, 2, 0);
+    _ = try m.addInteger(0, 1, 1);
+    _ = try m.addInteger(2, 2, 0);
+    _ = try m.addConstraint(&.{ .{ .variable = 0, .coefficient = 1e308 }, .{ .variable = 1, .coefficient = 0x1p27 }, .{ .variable = 2, .coefficient = -1e308 } }, 1, ex.model.inf);
+    try std.testing.expect(!ex.milp.feasible(&m, &.{ 2, 0, 2 }, 1e-7, true));
+    try std.testing.expect(ex.milp.feasible(&m, &.{ 2, 1, 2 }, 0, true));
+}
+
+test "MILP audited objective cancellation rounds once" {
+    var m = ex.Model.init(g);
+    defer m.deinit();
+    for ([_]f64{ 1e16, 1, -1e16 }) |cost| {
+        const id = try m.addBinary(cost);
+        m.variables.items[id].lower = 1;
+    }
+    for ([_]bool{ false, true }) |cuts| for ([_]usize{ 1, 4 }) |threads| {
+        var s = try m.solveMilp(.{ .cuts = cuts, .threads = threads });
+        defer s.deinit();
+        try std.testing.expectEqual(.optimal, s.status);
+        try std.testing.expectEqual(@as(f64, 1), s.objective);
+        try std.testing.expectEqual(@as(f64, 1), s.best_bound);
+    };
+}
+
+test "MILP fractional unbounded LP base does not prove integer unboundedness" {
+    var m = ex.Model.init(g);
+    defer m.deinit();
+    _ = try m.addInteger(0, 1, 0);
+    _ = try m.addVar(0, ex.model.inf, -1);
+    _ = try m.addConstraint(&.{.{ .variable = 0, .coefficient = 0x1p27 }}, 1, 1);
+    for ([_]bool{ false, true }) |cuts| for ([_]usize{ 1, 4 }) |threads| {
+        var s = try m.solveMilp(.{ .cuts = cuts, .threads = threads, .pump_iterations = 0, .strong_candidates = 0 });
+        defer s.deinit();
+        try std.testing.expectEqual(.infeasible, s.status);
+        try std.testing.expectEqual(ex.model.inf, s.best_bound);
+    };
+}
+
+test "MILP exact integer feasible unbounded base is still supported" {
+    var m = ex.Model.init(g);
+    defer m.deinit();
+    _ = try m.addInteger(1, 1, 0);
+    _ = try m.addVar(0, ex.model.inf, -1);
+    _ = try m.addConstraint(&.{.{ .variable = 0, .coefficient = 1 }}, 1, 1);
+    for ([_]bool{ false, true }) |cuts| for ([_]usize{ 1, 4 }) |threads| {
+        var s = try m.solveMilp(.{ .cuts = cuts, .threads = threads });
+        defer s.deinit();
+        try std.testing.expectEqual(.unbounded, s.status);
+        try std.testing.expectEqual(-ex.model.inf, s.objective);
+        try std.testing.expectEqual(-ex.model.inf, s.best_bound);
+        try std.testing.expect(ex.milp.feasible(&m, s.x, 0, true));
+    };
+}
+
+test "MILP node limit retains rigorous frontier bounds and hard node budget" {
+    var m = ex.Model.init(g);
+    defer m.deinit();
+    _ = try m.addBinary(1);
+    _ = try m.addConstraint(&.{.{ .variable = 0, .coefficient = 1 }}, 0.5, ex.model.inf);
+    var s = try m.solveMilp(.{ .cuts = false, .max_nodes = 1, .pump_iterations = 0, .strong_candidates = 0 });
+    defer s.deinit();
+    try std.testing.expectEqual(.node_limit, s.status);
+    try std.testing.expectEqual(@as(usize, 1), s.nodes);
+    try std.testing.expectEqual(@as(f64, 0.5), s.best_bound);
+    try std.testing.expect(s.best_bound <= 1 and s.objective >= 1);
+    var u = ex.Model.init(g);
+    defer u.deinit();
+    _ = try u.addInteger(0, 1, 0);
+    _ = try u.addVar(0, ex.model.inf, -1);
+    _ = try u.addConstraint(&.{.{ .variable = 0, .coefficient = 0x1p27 }}, 1, 1);
+    var limited = try u.solveMilp(.{ .cuts = false, .max_nodes = 1 });
+    defer limited.deinit();
+    try std.testing.expectEqual(.node_limit, limited.status);
+    try std.testing.expectEqual(-ex.model.inf, limited.best_bound);
+}
+
+test "MILP tiny negative integer cut coefficients preserve large-bound optimum" {
+    var m = ex.Model.init(g);
+    defer m.deinit();
+    _ = try m.addInteger(0, 1, -1);
+    _ = try m.addInteger(0, 0x1p41, 3 * 0x1p-43);
+    _ = try m.addConstraint(&.{ .{ .variable = 0, .coefficient = 1 }, .{ .variable = 1, .coefficient = -0x1p-42 } }, -ex.model.inf, 0.5);
+    // x=1 needs z>=2^41 and costs-1/4; x=0,z=0 costs0.
+    for ([_]bool{ false, true }) |cuts| for ([_]usize{ 1, 4 }) |threads| {
+        var s = try m.solveMilp(.{ .cuts = cuts, .threads = threads, .pump_iterations = 0, .strong_candidates = 0 });
+        defer s.deinit();
+        try std.testing.expectEqual(.optimal, s.status);
+        try std.testing.expectEqual(@as(f64, -0.25), s.objective);
+        try std.testing.expectEqual(@as(f64, -0.25), s.best_bound);
+        try std.testing.expect(ex.milp.feasible(&m, s.x, 0, true));
+    };
+}
+
+test "MILP tiny mixed cut coefficients are not dropped" {
+    var m = ex.Model.init(g);
+    defer m.deinit();
+    _ = try m.addInteger(0, 1, 1);
+    _ = try m.addVar(0, 0x1p49, 3 * 0x1p-51);
+    _ = try m.addConstraint(&.{ .{ .variable = 0, .coefficient = 1 }, .{ .variable = 1, .coefficient = 0x1p-50 } }, 0.5, ex.model.inf);
+    // x=0 requires y=2^49 and costs3/4; x=1,y=0 costs1.
+    for ([_]bool{ false, true }) |cuts| for ([_]usize{ 1, 4 }) |threads| {
+        var s = try m.solveMilp(.{ .cuts = cuts, .threads = threads, .pump_iterations = 0, .strong_candidates = 0 });
+        defer s.deinit();
+        try std.testing.expectEqual(.optimal, s.status);
+        try std.testing.expectEqual(@as(f64, 0.75), s.objective);
+        try std.testing.expectEqual(@as(f64, 0.75), s.best_bound);
+        try std.testing.expect(ex.milp.feasible(&m, s.x, 0, true));
+    };
+}
+
+test "MILP exact source MIR handles a subnormal integer row bound" {
+    var m = ex.Model.init(g);
+    defer m.deinit();
+    _ = try m.addBinary(1);
+    _ = try m.addConstraint(&.{.{ .variable = 0, .coefficient = 1 }}, std.math.nextAfter(f64, 0, 1), ex.model.inf);
+    var s = try m.solveMilp(.{ .cuts = true, .pump_iterations = 0, .strong_candidates = 0 });
+    defer s.deinit();
+    try std.testing.expectEqual(.optimal, s.status);
+    try std.testing.expectEqual(@as(f64, 1), s.objective);
+    try std.testing.expect(ex.milp.feasible(&m, s.x, 0, true));
+}
+
+test "MILP guarded cut rounding and source tableau identity reject tampering" {
+    const cuts = @import("milp_cuts.zig");
+    try std.testing.expectEqual(@as(f64, 0.5), cuts.gmiUpper(0.125, 0.25, true).?);
+    var sum = ex.certificate.Sum{};
+    sum.add(cuts.gmiUpper(0.5, 0.25, true).?, 3);
+    sum.add(-2, 1);
+    try std.testing.expect(sum.nonNegative());
+    sum = .{};
+    sum.add(cuts.mirLower(1.5, 0.25, true).?, 3);
+    sum.add(-4, 1);
+    try std.testing.expect(sum.nonPositive());
+    sum = .{};
+    sum.add(cuts.mirLower(-0.5, 0.25, false).?, 3);
+    sum.add(2, 1);
+    try std.testing.expect(sum.nonPositive());
+    try std.testing.expect(cuts.gmiUpper(1, 1, true) == null);
+    var m = ex.Model.init(g);
+    defer m.deinit();
+    _ = try m.addInteger(0, 1, 1);
+    _ = try m.addVar(0, 1, 1);
+    _ = try m.addConstraint(&.{ .{ .variable = 0, .coefficient = 1 }, .{ .variable = 1, .coefficient = 2 } }, 0.5, ex.model.inf);
+    var s = try m.solveLp(.{ .algorithm = .dictionary });
+    defer s.deinit();
+    try std.testing.expect(cuts.canonicalExact(&m, &s));
+    const original = s.canonical.a[0];
+    s.canonical.a[0] += 1;
+    try std.testing.expect(!cuts.canonicalExact(&m, &s));
+    s.canonical.a[0] = original;
+    const weights = try g.alloc(f64, s.canonical.m);
+    defer g.free(weights);
+    var checked: bool = false;
+    for (s.proof.basis.?.basic, 0..) |id, row| if (id >= 0 and id < s.canonical.n) {
+        try std.testing.expect(cuts.tableauExact(&s, row, weights));
+        const index = row * (s.canonical.n + 2) + s.canonical.n + 1;
+        s.proof.basis.?.tableau[index] += 0.125;
+        try std.testing.expect(!cuts.tableauExact(&s, row, weights));
+        checked = true;
+        break;
+    };
+    try std.testing.expect(checked);
+}

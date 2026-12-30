@@ -1,5 +1,5 @@
 //! Pure Zig 0.16 mathematical programming module, zero external dependencies.
-pub const version = "0.1.0";
+pub const version = "0.1.1";
 pub const sparse = @import("sparse.zig");
 pub const certificate = @import("certificate.zig");
 pub const simplex = @import("simplex.zig");

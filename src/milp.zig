@@ -4,6 +4,8 @@
 const std = @import("std");
 const model = @import("model.zig");
 const simplex = @import("simplex.zig");
+const cert = @import("certificate.zig");
+const cut_math = @import("milp_cuts.zig");
 const Allocator = std.mem.Allocator;
 pub const Options = struct { max_nodes: usize = 100000, tolerance: f64 = 1e-7, threads: usize = 1, strong_candidates: usize = 3, reliability: usize = 2, diving: bool = false, cuts: bool = true, cut_rounds: usize = 2, pump_iterations: usize = 4 };
 pub const Status = enum { optimal, infeasible, unbounded, node_limit };
@@ -20,23 +22,103 @@ pub const Solution = struct {
         s.* = undefined;
     }
 };
+/// Integer membership is exact; tolerance applies only to requested numerical
+/// row/bound checks. Incumbents and unbounded bases use tolerance zero.
 pub fn feasible(m: *const model.Model, x: []const f64, tol: f64, integer: bool) bool {
-    if (x.len != m.variables.items.len) return false;
+    if (x.len != m.variables.items.len or !std.math.isFinite(tol) or tol < 0 or m.quadratic.items.len != 0 or m.cones.items.len != 0) return false;
     for (x, m.variables.items) |v, b| {
-        if (!std.math.isFinite(v) or v < b.lower - tol or v > b.upper + tol) return false;
-        if (integer and b.kind != .continuous and @abs(v - @round(v)) > tol) return false;
+        if (!std.math.isFinite(v)) return false;
+        if (integer and b.kind != .continuous and v != @round(v)) return false;
+        if (integer and b.kind == .binary and v != 0 and v != 1) return false;
+        var sum = cert.Sum{};
+        sum.add(v, 1);
+        if (std.math.isFinite(b.upper) and !sum.le(b.upper, tol)) return false;
+        sum = .{};
+        sum.add(-v, 1);
+        if (std.math.isFinite(b.lower) and !sum.le(-b.lower, tol)) return false;
     }
     for (m.constraints.items) |r| {
-        var a: f64 = 0;
-        for (r.terms) |t| a += t.coefficient * x[t.variable];
-        if (a < r.lower - tol or a > r.upper + tol) return false;
+        var sum = cert.Sum{};
+        for (r.terms) |t| {
+            if (t.variable >= x.len) return false;
+            sum.add(t.coefficient, x[t.variable]);
+        }
+        if (!sum.valid) return false;
+        if (std.math.isFinite(r.upper) and !sum.le(r.upper, tol)) return false;
+        sum.negative = !sum.negative;
+        if (std.math.isFinite(r.lower) and !sum.le(-r.lower, tol)) return false;
     }
     return true;
 }
-fn objective(m: *const model.Model, x: []const f64) f64 {
-    var v = m.objective_offset;
-    for (x, m.variables.items) |a, b| v += a * b.cost;
-    return v;
+/// An incumbent's reported value is an outward upper bound on its exact cost.
+fn objective(m: *const model.Model, x: []const f64) ?f64 {
+    var sum = cert.Sum{};
+    sum.add(m.objective_offset, 1);
+    for (x, m.variables.items) |a, b| sum.add(a, b.cost);
+    return cut_math.roundUpper(sum);
+}
+fn relaxationOptions(m: *const model.Model, algorithm: simplex.Algorithm) simplex.Options {
+    var tolerance: f64 = 1e-9;
+    for (m.variables.items) |v| if (v.cost != 0) {
+        tolerance = @min(tolerance, @abs(v.cost) * 0x1p-10);
+    };
+    for (m.constraints.items) |r| for (r.terms) |t| if (t.coefficient != 0) {
+        tolerance = @min(tolerance, @abs(t.coefficient) * 0x1p-10);
+    };
+    return .{ .algorithm = algorithm, .tolerance = @max(tolerance, std.math.nextAfter(f64, 0, 1)) };
+}
+/// Sparse factorization may reject a small but nonzero pivot. The independently
+/// verified dictionary path is an explicit cold fallback, not a status waiver.
+fn solveRelaxation(m: *const model.Model, options: simplex.Options, basis: ?*const simplex.Basis) !model.LpSolution {
+    return m.solveLpWarm(options, basis) catch |err| {
+        if (err != error.Singular) return err;
+        var fallback = options;
+        fallback.algorithm = .dictionary;
+        return m.solveLp(fallback);
+    };
+}
+fn closesGap(lower: f64, upper: f64, tolerance: f64) bool {
+    if (!std.math.isFinite(lower) or !std.math.isFinite(upper)) return false;
+    var gap = cert.Sum{};
+    gap.add(upper, 1);
+    gap.add(-lower, 1);
+    gap.add(-tolerance, 1);
+    return gap.nonPositive();
+}
+fn effectiveDual(r: model.Row, y: f64) f64 {
+    if (y > 0 and std.math.isFinite(r.lower)) return y;
+    if (y < 0 and std.math.isFinite(r.upper)) return y;
+    return 0;
+}
+/// A source-coordinate box/Lagrangian lower bound. Negative reduced costs are
+/// charged at finite upper bounds, never dismissed by an unweighted tolerance.
+fn relaxationBound(m: *const model.Model, lp: *const model.LpSolution) !f64 {
+    if (lp.status == .infeasible) return model.inf;
+    if (lp.status != .optimal) return -model.inf;
+    if (lp.y.len != m.constraints.items.len) return error.UncertifiedRelaxationBound;
+    const residuals = try m.allocator.alloc(cert.Sum, m.variables.items.len);
+    defer m.allocator.free(residuals);
+    for (residuals, m.variables.items) |*sum, v| {
+        sum.* = .{};
+        sum.add(v.cost, 1);
+    }
+    var bound = cert.Sum{};
+    bound.add(m.objective_offset, 1);
+    for (m.constraints.items, lp.y) |r, weight| {
+        if (!std.math.isFinite(weight)) return error.UncertifiedRelaxationBound;
+        const y = effectiveDual(r, weight);
+        if (y == 0) continue;
+        bound.add(y, if (y > 0) r.lower else r.upper);
+        for (r.terms) |t| residuals[t.variable].add(-y, t.coefficient);
+    }
+    for (residuals, m.variables.items) |sum, v| {
+        if (!sum.valid) return error.UncertifiedRelaxationBound;
+        if (sum.zero()) continue;
+        const endpoint = if (sum.negative) v.upper else v.lower;
+        if (!std.math.isFinite(endpoint)) return -model.inf;
+        bound.merge(model.scaleProductSum(sum, endpoint));
+    }
+    return cut_math.roundLower(bound) orelse error.UncertifiedRelaxationBound;
 }
 /// Pure cut formulas are exposed for independent validation and future tableau separation.
 /// GMI for x_B=b-sum a_j x_j, x>=0, x_B integer. Returns normalized coefficients.
@@ -64,11 +146,13 @@ fn coverCuts(m: *model.Model) !usize {
         const r = m.constraints.items[ri];
         if (!std.math.isFinite(r.upper) or r.upper < 0) continue;
         cover.clearRetainingCapacity();
-        var sum: f64 = 0;
+        var sum = cert.Sum{};
+        sum.add(-r.upper, 1);
         var valid = true;
         // Repeated terms would invalidate a binary cover; reject them.
         for (r.terms, 0..) |t, k| {
-            if (t.coefficient <= 0 or m.variables.items[t.variable].kind != .binary) {
+            const v = m.variables.items[t.variable];
+            if (!std.math.isFinite(t.coefficient) or t.coefficient <= 0 or v.kind != .binary or v.lower < 0 or v.upper > 1) {
                 valid = false;
                 break;
             }
@@ -79,15 +163,17 @@ fn coverCuts(m: *model.Model) !usize {
         if (!valid) continue;
         for (r.terms) |t| {
             try cover.append(g, t);
-            sum += t.coefficient;
-            if (sum > r.upper + 1e-9) break;
+            sum.add(t.coefficient, 1);
+            if (sum.valid and !sum.negative and !sum.zero()) break;
         }
-        if (sum <= r.upper + 1e-9) continue;
+        if (!sum.valid or sum.negative or sum.zero()) continue;
         var k = cover.items.len;
         while (k > 0) {
             k -= 1;
-            if (sum - cover.items[k].coefficient > r.upper + 1e-9) {
-                sum -= cover.items[k].coefficient;
+            var reduced = sum;
+            reduced.add(-cover.items[k].coefficient, 1);
+            if (reduced.valid and !reduced.negative and !reduced.zero()) {
+                sum = reduced;
                 _ = cover.orderedRemove(k);
             }
         }
@@ -97,78 +183,91 @@ fn coverCuts(m: *model.Model) !usize {
     }
     return count;
 }
-/// Separate dictionary GMI and source-row MIR cuts in original coordinates.
-/// Free/split variables are deliberately excluded: no unsafe split-to-original
-/// projection is attempted. Nonbasic slacks are treated as continuous.
+/// GMI requires an exact source/tableau identity; MIR uses exact source rows.
+/// Both directions are weakened outward, retaining every nonzero coefficient.
 fn mixedCuts(m: *model.Model, lp: *const model.LpSolution, limit: usize) !usize {
-    if (lp.status != .optimal or lp.proof.basis == null or lp.proof.basis.?.tableau.len == 0) return 0;
-    const canonical = lp.canonical;
-    const n = canonical.n;
-    if (n != m.variables.items.len) return 0;
-    for (m.variables.items) |v| if (!std.math.isFinite(v.lower) or (v.kind != .continuous and @abs(v.lower - @round(v.lower)) > 1e-8)) return 0;
+    if (lp.status != .optimal or lp.proof.basis == null or lp.proof.basis.?.tableau.len == 0 or !cut_math.canonicalExact(m, lp)) return 0;
+    const c = lp.canonical;
+    const n = c.n;
     const g = m.allocator;
     const coefficients = try g.alloc(f64, n);
     defer g.free(coefficients);
+    const basis = lp.proof.basis.?;
+    const gamma = try g.alloc(f64, basis.nonbasic.len);
+    defer g.free(gamma);
+    const weights = try g.alloc(f64, c.m);
+    defer g.free(weights);
     var terms: std.ArrayList(model.Term) = .empty;
     defer terms.deinit(g);
-    var cuts: usize = 0;
-    const basis = lp.proof.basis.?;
+    var count: usize = 0;
     const width = n + 2;
-    for (basis.basic, 0..) |id, row| {
-        if (cuts >= limit) break;
-        if (id < 0 or id >= n or m.variables.items[@intCast(id)].kind == .continuous) continue;
+    gmi: for (basis.basic, 0..) |id, row| {
+        if (count >= limit) break;
+        if (id < 0 or id >= n or m.variables.items[@intCast(id)].kind == .continuous or !cut_math.tableauExact(lp, row, weights)) continue;
         const b = basis.tableau[row * width + n + 1];
-        const fraction = b - @floor(b);
-        if (fraction < 1e-6 or fraction > 1 - 1e-6) continue;
-        @memset(coefficients, 0);
-        var rhs: f64 = 1;
+        if (b < 0 or b == @floor(b)) continue;
+        @memset(gamma, 0);
+        var rhs = cert.Sum{};
+        rhs.add(1, 1);
         for (basis.nonbasic, 0..) |nonbasic, col| {
             if (nonbasic < 0) continue;
-            const a = basis.tableau[row * width + col];
             const integer = nonbasic < n and m.variables.items[@intCast(nonbasic)].kind != .continuous;
-            const coefficient = gmiCoefficient(a, b, integer);
-            if (nonbasic < n) coefficients[@intCast(nonbasic)] += coefficient else {
-                const r: @TypeOf(n) = @intCast(nonbasic - @as(i64, @intCast(n)));
-                rhs -= coefficient * canonical.b[r];
-                for (0..n) |j| coefficients[j] -= coefficient * canonical.a[r * n + j];
+            gamma[col] = cut_math.gmiUpper(basis.tableau[row * width + col], b, integer) orelse continue :gmi;
+            if (nonbasic >= n) {
+                const r: usize = @intCast(nonbasic - @as(i64, @intCast(n)));
+                if (r >= c.m) continue :gmi;
+                rhs.add(-gamma[col], c.b[r]);
             }
         }
-        var lhs: f64 = 0;
-        for (coefficients, lp.proof.x) |a, x| lhs += a * x;
-        if (lhs >= rhs - 1e-6) continue;
-        terms.clearRetainingCapacity();
-        for (coefficients, m.variables.items, 0..) |a, v, j| {
-            rhs += a * v.lower;
-            if (@abs(a) > 1e-12) try terms.append(g, .{ .variable = j, .coefficient = a });
+        for (0..n) |j| {
+            var coefficient = cert.Sum{};
+            for (basis.nonbasic, gamma) |nonbasic, v| {
+                if (nonbasic == j) coefficient.add(v, 1) else if (nonbasic >= n) {
+                    const r: usize = @intCast(nonbasic - @as(i64, @intCast(n)));
+                    coefficient.add(-v, c.a[r * n + j]);
+                }
+            }
+            coefficients[j] = cut_math.roundUpper(coefficient) orelse continue :gmi;
+            rhs.add(coefficients[j], m.variables.items[j].lower);
         }
-        _ = try m.addConstraint(terms.items, rhs - 1e-8, model.inf);
-        cuts += 1;
+        const lower = cut_math.roundLower(rhs) orelse continue;
+        var violation = cert.Sum{};
+        for (coefficients, lp.x) |a, x| violation.add(a, x);
+        violation.add(-lower, 1);
+        violation.add(1e-6, 1);
+        if (!violation.valid or !violation.negative or violation.zero()) continue;
+        terms.clearRetainingCapacity();
+        for (coefficients, 0..) |a, j| if (a != 0) try terms.append(g, .{ .variable = j, .coefficient = a });
+        _ = try m.addConstraint(terms.items, lower, model.inf);
+        count += 1;
     }
-    for (canonical.b, 0..) |b, row| {
-        if (cuts >= limit) break;
-        const fraction = b - @floor(b);
-        if (fraction < 1e-6 or fraction > 1 - 1e-6) continue;
-        var lhs: f64 = 0;
-        var rhs = @floor(b);
+    mir: for (c.b, 0..) |b, row| {
+        if (count >= limit) break;
+        if (b == @floor(b)) continue;
+        var rhs = cert.Sum{};
+        rhs.add(@floor(b), 1);
         for (m.variables.items, 0..) |v, j| {
-            const a = canonical.a[row * n + j];
-            coefficients[j] = if (v.kind != .continuous) mirCoefficient(a, b) else if (a < 0) a / (1 - fraction) else 0;
-            lhs += coefficients[j] * lp.proof.x[j];
+            coefficients[j] = cut_math.mirLower(c.a[row * n + j], b, v.kind != .continuous) orelse continue :mir;
+            rhs.add(coefficients[j], v.lower);
         }
-        if (lhs <= rhs + 1e-6) continue;
+        const upper = cut_math.roundUpper(rhs) orelse continue;
+        var violation = cert.Sum{};
+        for (coefficients, lp.x) |a, x| violation.add(a, x);
+        violation.add(-upper, 1);
+        violation.add(-1e-6, 1);
+        if (!violation.valid or violation.negative or violation.zero()) continue;
         terms.clearRetainingCapacity();
-        for (coefficients, m.variables.items, 0..) |a, v, j| {
-            rhs += a * v.lower;
-            if (@abs(a) > 1e-12) try terms.append(g, .{ .variable = j, .coefficient = a });
-        }
-        _ = try m.addConstraint(terms.items, -model.inf, rhs + 1e-8);
-        cuts += 1;
+        for (coefficients, 0..) |a, j| if (a != 0) try terms.append(g, .{ .variable = j, .coefficient = a });
+        _ = try m.addConstraint(terms.items, -model.inf, upper);
+        count += 1;
     }
-    return cuts;
+    return count;
 }
 const Node = struct {
     m: model.Model,
     lp: model.LpSolution,
+    lower_bound: f64,
+    relax_tolerance: f64,
     depth: usize,
     serial: usize,
     fn deinit(n: *Node) void {
@@ -179,10 +278,11 @@ const Node = struct {
 const Job = struct {
     m: *const model.Model,
     basis: ?*const simplex.Basis,
+    tolerance: f64,
     result: ?model.LpSolution = null,
     err: ?anyerror = null,
     fn run(j: *Job) void {
-        j.result = j.m.solveLpWarm(.{}, j.basis) catch |err| {
+        j.result = solveRelaxation(j.m, .{ .tolerance = j.tolerance }, j.basis) catch |err| {
             j.err = err;
             return;
         };
@@ -198,7 +298,7 @@ fn children(parent: *Node, var_id: usize, o: Options, serial: usize) ![2]Node {
     left.variables.items[var_id].upper = @min(left.variables.items[var_id].upper, @floor(value));
     right.variables.items[var_id].lower = @max(right.variables.items[var_id].lower, @ceil(value));
     const basis = if (parent.lp.proof.basis) |*b| b else null;
-    var jobs = [_]Job{ .{ .m = &left, .basis = basis }, .{ .m = &right, .basis = basis } };
+    var jobs = [_]Job{ .{ .m = &left, .basis = basis, .tolerance = parent.relax_tolerance }, .{ .m = &right, .basis = basis, .tolerance = parent.relax_tolerance } };
     if (o.threads > 1) {
         const thread = try std.Thread.spawn(.{}, Job.run, .{&jobs[0]});
         Job.run(&jobs[1]);
@@ -211,7 +311,12 @@ fn children(parent: *Node, var_id: usize, o: Options, serial: usize) ![2]Node {
         r.deinit();
     };
     for (jobs) |j| if (j.err) |err| return err;
-    return .{ .{ .m = left, .lp = jobs[0].result.?, .depth = parent.depth + 1, .serial = serial }, .{ .m = right, .lp = jobs[1].result.?, .depth = parent.depth + 1, .serial = serial + 1 } };
+    const left_bound = try relaxationBound(&left, &jobs[0].result.?);
+    const right_bound = try relaxationBound(&right, &jobs[1].result.?);
+    return .{
+        .{ .m = left, .lp = jobs[0].result.?, .lower_bound = left_bound, .relax_tolerance = parent.relax_tolerance, .depth = parent.depth + 1, .serial = serial },
+        .{ .m = right, .lp = jobs[1].result.?, .lower_bound = right_bound, .relax_tolerance = parent.relax_tolerance, .depth = parent.depth + 1, .serial = serial + 1 },
+    };
 }
 pub fn solve(original: *const model.Model, o: Options) !Solution {
     if (o.threads == 0 or o.max_nodes == 0 or !std.math.isFinite(o.tolerance) or o.tolerance <= 0) return error.InvalidOptions;
@@ -230,20 +335,25 @@ pub fn solve(original: *const model.Model, o: Options) !Solution {
         for (root.variables.items) |*v| if (v.kind != .continuous) {
             v.lower = @ceil(v.lower);
             v.upper = @floor(v.upper);
+            if (v.kind == .binary) {
+                v.lower = @max(0, v.lower);
+                v.upper = @min(1, v.upper);
+            }
         };
         cuts = if (o.cuts) try coverCuts(&root) else 0;
-        var relax = try root.solveLp(.{ .algorithm = if (o.cuts) .dictionary else .revised });
+        const lp_options = relaxationOptions(original, if (o.cuts) .dictionary else .revised);
+        var relax = try solveRelaxation(&root, lp_options, null);
         errdefer relax.deinit();
         if (o.cuts) for (0..o.cut_rounds) |_| {
             const added = try mixedCuts(&root, &relax, 8);
             if (added == 0) break;
             cuts += added;
-            const fresh = try root.solveLp(.{ .algorithm = .dictionary });
+            const fresh = try solveRelaxation(&root, lp_options, null);
             relax.deinit();
             relax = fresh;
         };
-        bound = relax.objective;
-        try queue.append(g, .{ .m = root, .lp = relax, .depth = 0, .serial = 0 });
+        const root_bound = try relaxationBound(&root, &relax);
+        try queue.append(g, .{ .m = root, .lp = relax, .lower_bound = root_bound, .relax_tolerance = lp_options.tolerance, .depth = 0, .serial = 0 });
     }
     const x = try g.alloc(f64, original.variables.items.len);
     errdefer g.free(x);
@@ -259,9 +369,9 @@ pub fn solve(original: *const model.Model, o: Options) !Solution {
     @memset(observations, 0);
     return search(original, o, g, &queue, x, &incumbent, &bound, &nodes, &serial, costs, observations, cuts);
 }
-fn record(original: *const model.Model, candidate: []const f64, tol: f64, x: []f64, incumbent: *f64) bool {
-    if (!feasible(original, candidate, tol, true)) return false;
-    const obj = objective(original, candidate);
+fn record(original: *const model.Model, candidate: []const f64, _: f64, x: []f64, incumbent: *f64) bool {
+    if (!feasible(original, candidate, 0, true)) return false;
+    const obj = objective(original, candidate) orelse return false;
     if (obj < incumbent.*) {
         incumbent.* = obj;
         @memcpy(x, candidate);
@@ -286,7 +396,7 @@ fn pump(node: *const Node, original: *const model.Model, o: Options, x: []f64, i
                 v.lower = t;
                 v.upper = t;
             };
-            var repaired = try fixed.solveLp(.{});
+            var repaired = try solveRelaxation(&fixed, .{ .tolerance = node.relax_tolerance }, null);
             defer repaired.deinit();
             if (repaired.status == .optimal and record(original, repaired.x, o.tolerance, x, incumbent)) return;
         }
@@ -299,7 +409,7 @@ fn pump(node: *const Node, original: *const model.Model, o: Options, x: []f64, i
             _ = try distance.addConstraint(&.{ .{ .variable = j, .coefficient = 1 }, .{ .variable = d, .coefficient = -1 } }, -model.inf, target[j]);
             _ = try distance.addConstraint(&.{ .{ .variable = j, .coefficient = -1 }, .{ .variable = d, .coefficient = -1 } }, -model.inf, -target[j]);
         };
-        var relaxed = try distance.solveLp(.{});
+        var relaxed = try solveRelaxation(&distance, .{ .tolerance = node.relax_tolerance }, null);
         defer relaxed.deinit();
         if (relaxed.status != .optimal) return;
         if (record(original, relaxed.x[0..n], o.tolerance, x, incumbent)) return;
@@ -327,7 +437,7 @@ fn pump(node: *const Node, original: *const model.Model, o: Options, x: []f64, i
 fn dive(node: *const Node, original: *const model.Model, o: Options, x: []f64, incumbent: *f64) !void {
     var m = try node.m.clone(node.m.allocator);
     defer m.deinit();
-    var lp = try m.solveLp(.{});
+    var lp = try solveRelaxation(&m, .{ .tolerance = node.relax_tolerance }, null);
     defer lp.deinit();
     for (0..16) |_| {
         if (lp.status != .optimal) return;
@@ -347,101 +457,107 @@ fn dive(node: *const Node, original: *const model.Model, o: Options, x: []f64, i
         const v = &m.variables.items[j];
         if (target < lp.x[j]) v.upper = target else v.lower = target;
         const warm = if (lp.proof.basis) |*b| b else null;
-        const next = try m.solveLpWarm(.{}, warm);
+        const next = try solveRelaxation(&m, .{ .tolerance = node.relax_tolerance }, warm);
         lp.deinit();
         lp = next;
     }
 }
 fn search(original: *const model.Model, o: Options, g: Allocator, queue: *std.ArrayList(Node), x: []f64, incumbent: *f64, bound: *f64, nodes: *usize, serial: *usize, costs: []f64, observations: []usize, cuts: usize) !Solution {
-    // Queue/x ownership remains with caller on failure.
     var status: Status = .optimal;
     while (queue.items.len > 0) {
-        if (nodes.* >= o.max_nodes and nodes.* > 1) {
-            status = .node_limit;
-            break;
-        }
         var best: usize = 0;
         for (queue.items, 0..) |n, i| {
             const old = queue.items[best];
-            if ((o.diving and n.depth > old.depth) or (!o.diving and (n.lp.objective < old.lp.objective or (n.lp.objective == old.lp.objective and n.serial < old.serial)))) best = i;
+            if ((o.diving and n.depth > old.depth) or (!o.diving and (n.lower_bound < old.lower_bound or (n.lower_bound == old.lower_bound and n.serial < old.serial)))) best = i;
         }
         var node = queue.orderedRemove(best);
         defer node.deinit();
         if (node.lp.status == .infeasible) continue;
-        if (node.lp.status == .unbounded) {
-            if (!feasible(original, node.lp.x, o.tolerance, true)) return error.UnboundedIntegerRelaxationUnsupported;
-            const ray = try node.lp.canonical.reconstruct(g, node.lp.proof.ray, true);
-            defer g.free(ray);
-            for (ray, original.variables.items) |r, v| if (v.kind != .continuous and @abs(r - @round(r)) > o.tolerance) return error.UnboundedIntegerRelaxationUnsupported;
-            @memcpy(x, node.lp.x);
-            incumbent.* = -model.inf;
-            bound.* = -model.inf;
-            status = .unbounded;
-            break;
-        }
-        if (node.lp.status != .optimal) return error.RelaxationLimit;
-        bound.* = node.lp.objective;
-        if (node.lp.objective >= incumbent.* - o.tolerance) continue;
-        const rounded = try g.dupe(f64, node.lp.x);
-        defer g.free(rounded);
-        for (rounded, original.variables.items) |*v, b| if (b.kind != .continuous) {
-            v.* = @round(v.*);
-        };
-        if (feasible(original, rounded, o.tolerance, true)) {
-            const obj = objective(original, rounded);
-            if (obj < incumbent.*) {
-                incumbent.* = obj;
-                @memcpy(x, rounded);
-            }
-        }
-        if (node.depth == 0 and incumbent.* == model.inf) {
-            try pump(&node, original, o, x, incumbent);
-            try dive(&node, original, o, x, incumbent);
-        }
         var chosen: ?usize = null;
         var score: f64 = -1;
         for (node.lp.x, node.m.variables.items, 0..) |v, b, j| {
-            const f = v - @floor(v);
-            if (b.kind == .continuous or @min(f, 1 - f) <= o.tolerance) continue;
-            const s = @min(f, 1 - f) * costs[j];
+            // Branch only when BOTH integer children strictly shrink the domain.
+            // A tolerance-infeasible LP value just outside a bound would otherwise
+            // regenerate an identical child forever (especially with pseudocosts).
+            if (b.kind == .continuous or v == @round(v) or @floor(v) < b.lower or @ceil(v) > b.upper) continue;
+            const distance = @abs(v - @round(v));
+            const s = distance * costs[j];
             if (s > score) {
                 score = s;
                 chosen = j;
             }
         }
-        if (chosen == null) {
-            // Incumbents contain exact rounded integers, never tolerance-fractional
-            // LP values (whose cost can spuriously beat the integer optimum).
-            if (!record(original, rounded, o.tolerance, x, incumbent)) {
+        if (node.lp.status == .unbounded) {
+            if (chosen == null) {
+                if (!feasible(original, node.lp.x, 0, true) or !node.lp.verify(0)) return error.UnboundedIntegerRelaxationUnsupported;
+                const ray = try node.lp.canonical.reconstruct(g, node.lp.proof.ray, true);
+                defer g.free(ray);
+                for (ray, original.variables.items) |r, v| if (v.kind != .continuous and r != @round(r)) return error.UnboundedIntegerRelaxationUnsupported;
+                @memcpy(x, node.lp.x);
+                incumbent.* = -model.inf;
+                bound.* = -model.inf;
+                status = .unbounded;
+                break;
+            }
+            // A fractional unbounded LP base proves nothing about integer
+            // feasibility: partition its integer variable before classifying.
+        } else {
+            if (node.lp.status != .optimal) return error.RelaxationLimit;
+            if (closesGap(node.lower_bound, incumbent.*, o.tolerance)) {
+                bound.* = @min(bound.*, node.lower_bound);
+                continue;
+            }
+            const rounded = try g.dupe(f64, node.lp.x);
+            defer g.free(rounded);
+            for (rounded, original.variables.items) |*v, b| if (b.kind != .continuous) {
+                v.* = @round(v.*);
+            };
+            _ = record(original, rounded, o.tolerance, x, incumbent);
+            if (node.depth == 0 and incumbent.* == model.inf) {
+                try pump(&node, original, o, x, incumbent);
+                try dive(&node, original, o, x, incumbent);
+            }
+            if (closesGap(node.lower_bound, incumbent.*, o.tolerance)) {
+                bound.* = @min(bound.*, node.lower_bound);
+                continue;
+            }
+            if (chosen == null) {
                 var fixed = try node.m.clone(g);
                 defer fixed.deinit();
                 for (fixed.variables.items, rounded) |*v, t| if (v.kind != .continuous) {
                     v.lower = t;
                     v.upper = t;
                 };
-                var repaired = try fixed.solveLp(.{});
+                var repaired = try solveRelaxation(&fixed, .{ .tolerance = node.relax_tolerance }, null);
                 defer repaired.deinit();
                 if (repaired.status != .optimal or !record(original, repaired.x, o.tolerance, x, incumbent)) return error.IntegralRelaxationNumericalFailure;
+                // Never close an integral-looking node using a merely tolerant
+                // LP objective. Its rigorous lower bound must close the gap.
+                if (!closesGap(node.lower_bound, incumbent.*, o.tolerance)) return error.UncertifiedRelaxationBound;
+                bound.* = @min(bound.*, node.lower_bound);
+                continue;
             }
-            continue;
         }
-        // Reliability branching: bounded candidate probes, reuse chosen children.
+        if (nodes.* >= o.max_nodes or o.max_nodes - nodes.* < 2) {
+            status = .node_limit;
+            bound.* = @min(bound.*, node.lower_bound);
+            break;
+        }
         var pair = try children(&node, chosen.?, o, serial.*);
         var owned = true;
-        defer if (owned) {
-            for (&pair) |*n| n.deinit();
-        };
+        defer if (owned) for (&pair) |*n| n.deinit();
         nodes.* += 2;
         serial.* += 2;
-        const parent_obj = node.lp.objective;
+        const parent_obj = node.lower_bound;
         var bestscore: f64 = -1;
         var candidates: usize = 0;
         for (node.lp.x, node.m.variables.items, 0..) |v, b, j| {
-            const f = v - @floor(v);
-            if (b.kind == .continuous or @min(f, 1 - f) <= o.tolerance or observations[j] >= o.reliability or candidates >= o.strong_candidates or nodes.* >= o.max_nodes) continue;
+            const distance = @abs(v - @round(v));
+            if (b.kind == .continuous or distance == 0 or @floor(v) < b.lower or @ceil(v) > b.upper or observations[j] >= o.reliability or candidates >= o.strong_candidates) continue;
+            const same = j == chosen.?;
+            if (!same and (nodes.* >= o.max_nodes or o.max_nodes - nodes.* < 2)) break;
             candidates += 1;
             var trial: [2]Node = undefined;
-            const same = j == chosen.?;
             if (!same) {
                 trial = try children(&node, j, o, serial.*);
                 nodes.* += 2;
@@ -449,9 +565,13 @@ fn search(original: *const model.Model, o: Options, g: Allocator, queue: *std.Ar
             }
             const tested = if (same) &pair else &trial;
             var gain: f64 = 1e30;
-            for (tested) |n| gain = @min(gain, if (n.lp.status == .infeasible) @as(f64, 1e20) else @max(0, n.lp.objective - parent_obj));
+            for (tested) |n| {
+                const improvement = if (n.lp.status == .infeasible) @as(f64, 1e20) else if (std.math.isFinite(n.lower_bound) and std.math.isFinite(parent_obj)) @max(0, n.lower_bound - parent_obj) else 0;
+                gain = @min(gain, improvement);
+            }
             observations[j] += 1;
-            costs[j] = (costs[j] * @as(f64, @floatFromInt(observations[j] - 1)) + gain / @min(f, 1 - f)) / @as(f64, @floatFromInt(observations[j]));
+            const update = @min(1e30, gain / distance);
+            costs[j] = (costs[j] * @as(f64, @floatFromInt(observations[j] - 1)) + update) / @as(f64, @floatFromInt(observations[j]));
             if (gain > bestscore) {
                 bestscore = gain;
                 if (!same) {
@@ -466,12 +586,10 @@ fn search(original: *const model.Model, o: Options, g: Allocator, queue: *std.Ar
         owned = false;
     }
     if (status == .optimal and incumbent.* == model.inf) status = .infeasible;
-    if (status == .optimal) bound.* = incumbent.*;
+    if (status == .optimal) bound.* = @min(bound.*, incumbent.*);
     if (status == .node_limit) {
-        bound.* = model.inf;
-        for (queue.items) |n| if (n.lp.status == .optimal) {
-            bound.* = @min(bound.*, n.lp.objective);
-        };
+        bound.* = @min(bound.*, incumbent.*);
+        for (queue.items) |n| bound.* = @min(bound.*, n.lower_bound);
     }
     return .{ .allocator = g, .status = status, .x = x, .objective = incumbent.*, .best_bound = bound.*, .nodes = nodes.*, .cuts = cuts };
 }

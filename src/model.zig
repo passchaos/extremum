@@ -44,7 +44,7 @@ fn objectiveValue(m: *const Model, x: []const f64) ?f64 {
 }
 // Exact scaling of a product accumulator for source bound reconstruction.
 // Values outside the fixed accumulator's domain are uncertified, never rounded.
-fn scaled(sum: cert.Sum, factor: f64) cert.Sum {
+pub fn scaleProductSum(sum: cert.Sum, factor: f64) cert.Sum {
     if (!sum.valid or !std.math.isFinite(factor)) return .{ .valid = false };
     if (factor == 0) return .{};
     const bits: u64 = @bitCast(factor);
@@ -375,10 +375,10 @@ pub const LpSolution = struct {
             const coefficient = s.combined(j, false);
             if (std.math.isFinite(v.lower)) {
                 if (!coefficient.nonNegative()) return false;
-                dot.merge(scaled(coefficient, -v.lower));
+                dot.merge(scaleProductSum(coefficient, -v.lower));
             } else if (std.math.isFinite(v.upper)) {
                 if (!coefficient.nonPositive()) return false;
-                dot.merge(scaled(coefficient, -v.upper));
+                dot.merge(scaleProductSum(coefficient, -v.upper));
             } else if (!coefficient.zero()) return false;
         }
         dot.add(tol, 1);
@@ -395,10 +395,10 @@ pub const LpSolution = struct {
                 var neg = residual;
                 neg.negative = !neg.negative;
                 if (!neg.le(0, tol)) return false;
-                dual.merge(scaled(residual, v.lower));
+                dual.merge(scaleProductSum(residual, v.lower));
             } else if (std.math.isFinite(v.upper)) {
                 if (!residual.le(0, tol)) return false;
-                dual.merge(scaled(residual, v.upper));
+                dual.merge(scaleProductSum(residual, v.upper));
             } else {
                 var neg = residual;
                 neg.negative = !neg.negative;

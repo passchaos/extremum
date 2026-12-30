@@ -1,4 +1,12 @@
-# extremum 0.1.0
+# extremum 0.1.1
+
+**MILP safety erratum:** do not rely on v0.1.0 (`6fa047f`) MILP results.
+Independent adversarial review found an invalid cover cut from rounded sums,
+a fractional LP base misclassified as integer-unbounded, and a NaN feasibility
+hole. The corrective release uses exact row/cost accumulation, exact integer
+membership and checked source-coordinate bounds; see the correction report in
+`bench/MILP_CORRECTION.md`. Earlier passing LP/QP audit corpora did not establish
+MILP correctness.
 
 A standalone, **pure Zig 0.16.0**, CPU mathematical-programming foundation for
 `project-z`. No package dependencies, C ABI, C sources, headers, or libraries.
@@ -103,6 +111,32 @@ Warm snapshots include an A/c signature, dimensions, basis, and row orientation.
 Only RHS/bounds may change; incompatible snapshots are ignored and solved cold.
 Changing a bound from infinite to finite may change canonical dimensions and
 therefore invalidate the snapshot. No aliased mutable model is shared by workers.
+
+### MILP acceptance and cut admission
+
+Incumbents require exact integer membership and zero-tolerance source feasibility;
+`binary` variables remain in `{0,1}` even if their public bounds are widened.
+Rows and costs use the checked product accumulator, not naive sums. Reported
+incumbent costs round upward; source-coordinate box/Lagrangian lower bounds round
+downward and charge reduced-cost residuals at the correct finite bound. A tolerant
+LP objective alone never justifies pruning or closing an integral-looking node.
+`optimal` uses the absolute objective-gap tolerance and retains the lower bound
+rather than falsely setting it equal to the incumbent. `node_limit` retains all
+unresolved frontier bounds and never exceeds the requested relaxation budget.
+
+Binary covers require a strict exact coefficient-sum excess. Mixed cuts require
+exact source-to-canonical equivalence; GMI additionally checks the dictionary row
+identity, while MIR uses the original canonical rows. Coefficients/RHS are weakened
+outward and every nonzero coefficient is retained. Approximate unverified tableau
+rows are skipped, not certified. This can materially increase solve time; current
+K8 and scheduling benchmarks admit zero mixed cuts. Exact rational basis recovery
+is future work, not implemented by this release.
+
+Unbounded MILP results require an exact integer-feasible source base and verified
+integer ray; fractional LP bases are branched instead. General rational-ray scaling
+and exact non-dyadic continuous primal witnesses are not implemented. Extreme-scale
+or otherwise uncertified instances fail closed. These internal checks do **not**
+provide a complete independently replayable exact branch-and-cut proof trace.
 
 ### E-graph DAG extraction
 
@@ -210,7 +244,7 @@ independent validation. Quadratic/conic models use the Zig builder.
 
 ## Validation
 
-Latest verification: **61/61 Debug tests and 61/61 ReleaseSafe tests pass**,
+Latest parent verification: **72/72 Debug tests and 72/72 ReleaseSafe tests pass**,
 including the exercised exhaustive OOM paths, with no reported leaks. The
 ReleaseSafe installed CLI passes version, optimal MPS/MILP, infeasible, and
 unbounded smoke checks. Formatting, `git diff --check`, certificate line count,

@@ -1,4 +1,9 @@
-# Independent release verification — extremum 0.1.0
+# Historical verification record — extremum 0.1.0
+
+**WITHDRAWN AS MILP RELEASE SIGNOFF:** later independent MILP adversarial tests
+found false optimal/unbounded results. The checks below remain historical LP/QP
+and smoke evidence, not validation of the whole MILP solver. Do not consume
+v0.1.0 (`6fa047f`) for MILP. See `MILP_CORRECTION.md` and current `RESULTS.md`.
 
 Verified on Linux aarch64 (NVIDIA Thor host, CPU-only), Zig 0.16.0, 2026-12-30.
 No external solver performance comparison was run.
