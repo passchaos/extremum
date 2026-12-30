@@ -7,8 +7,9 @@ const simplex = @import("simplex.zig");
 const cert = @import("certificate.zig");
 const cut_math = @import("milp_cuts.zig");
 const exact_gmi = @import("exact_gmi.zig");
+const rational_dual = @import("rational_dual.zig");
 const Allocator = std.mem.Allocator;
-pub const Options = struct { max_nodes: usize = 100000, tolerance: f64 = 1e-7, threads: usize = 1, strong_candidates: usize = 3, reliability: usize = 2, diving: bool = false, cuts: bool = true, cut_rounds: usize = 2, pump_iterations: usize = 4, exact_gmi: bool = false, exact_gmi_options: exact_gmi.Options = .{} };
+pub const Options = struct { max_nodes: usize = 100000, tolerance: f64 = 1e-7, threads: usize = 1, strong_candidates: usize = 3, reliability: usize = 2, diving: bool = false, cuts: bool = true, cut_rounds: usize = 2, pump_iterations: usize = 4, exact_gmi: bool = false, exact_gmi_max_rounds: usize = 1, exact_gmi_options: exact_gmi.Options = .{}, exact_dual_bound: bool = false, exact_dual_options: rational_dual.Options = .{} };
 pub const Status = enum { optimal, infeasible, unbounded, node_limit };
 pub const Solution = struct {
     allocator: Allocator,
@@ -19,6 +20,7 @@ pub const Solution = struct {
     nodes: usize,
     cuts: usize,
     exact_gmi_stats: exact_gmi.Stats = .{},
+    exact_dual_stats: rational_dual.Stats = .{},
     pub fn deinit(s: *Solution) void {
         s.allocator.free(s.x);
         s.* = undefined;
@@ -121,6 +123,57 @@ fn relaxationBound(m: *const model.Model, lp: *const model.LpSolution) !f64 {
         bound.merge(model.scaleProductSum(sum, endpoint));
     }
     return cut_math.roundLower(bound) orelse error.UncertifiedRelaxationBound;
+}
+fn relaxationBoundForNode(m: *const model.Model, lp: *const model.LpSolution, o: Options, dual_stats: *rational_dual.Stats) !f64 {
+    if (lp.status == .infeasible) {
+        if (o.exact_dual_bound) {
+            if (rational_dual.certifyInfeasibleLp(m.allocator, m, lp, o.exact_dual_options, dual_stats)) |*cert_const| {
+                var c = cert_const.*;
+                c.deinit();
+            } else |err| {
+                if (err == error.OutOfMemory) return err;
+            }
+        }
+        return model.inf;
+    }
+    if (lp.status != .optimal) return -model.inf;
+    const float_bound: ?f64 = relaxationBound(m, lp) catch |err| switch (err) {
+        error.UncertifiedRelaxationBound => null,
+        else => return err,
+    };
+    if (!o.exact_dual_bound) return float_bound orelse error.UncertifiedRelaxationBound;
+    if (rational_dual.certifyLp(m.allocator, m, lp, o.exact_dual_options, dual_stats)) |*exact_const| {
+        var exact = exact_const.*;
+        defer exact.deinit();
+        return if (float_bound) |fb| @max(fb, exact.lower_bound) else exact.lower_bound;
+    } else |err| {
+        if (err == error.OutOfMemory) return err;
+        return float_bound orelse error.UncertifiedRelaxationBound;
+    }
+}
+fn isIntegral(m: *const model.Model, lp: *const model.LpSolution) bool {
+    if (lp.status != .optimal or lp.x.len != m.variables.items.len) return false;
+    for (lp.x, m.variables.items) |v, b| if (b.kind != .continuous) {
+        if (!std.math.isFinite(v) or v != @round(v)) return false;
+        if (b.kind == .binary and v != 0 and v != 1) return false;
+    };
+    return true;
+}
+fn allIntegersFixed(m: *const model.Model, rounded: []const f64) bool {
+    if (m.variables.items.len != rounded.len) return false;
+    for (m.variables.items, rounded) |v, t| if (v.kind != .continuous) {
+        if (v.lower != t or v.upper != t) return false;
+    };
+    return true;
+}
+fn gmiClockNow(o: exact_gmi.Options) i128 {
+    return if (o.clock) |c| c.now(c.context) else 0;
+}
+fn gmiElapsed(o: exact_gmi.Options, start: i128) u64 {
+    const subtraction = @subWithOverflow(gmiClockNow(o), start);
+    if (subtraction[1] != 0) return 0;
+    const d = subtraction[0];
+    return if (d > 0) @intCast(@min(d, std.math.maxInt(u64))) else 0;
 }
 /// Pure cut formulas are exposed for independent validation and future tableau separation.
 /// GMI for x_B=b-sum a_j x_j, x>=0, x_B integer. Returns normalized coefficients.
@@ -290,7 +343,7 @@ const Job = struct {
         };
     }
 };
-fn children(parent: *Node, var_id: usize, o: Options, serial: usize) ![2]Node {
+fn children(parent: *Node, var_id: usize, o: Options, serial: usize, dual_stats: *rational_dual.Stats) ![2]Node {
     const g = parent.m.allocator;
     var left = try parent.m.clone(g);
     errdefer left.deinit();
@@ -313,8 +366,8 @@ fn children(parent: *Node, var_id: usize, o: Options, serial: usize) ![2]Node {
         r.deinit();
     };
     for (jobs) |j| if (j.err) |err| return err;
-    const left_bound = try relaxationBound(&left, &jobs[0].result.?);
-    const right_bound = try relaxationBound(&right, &jobs[1].result.?);
+    const left_bound = try relaxationBoundForNode(&left, &jobs[0].result.?, o, dual_stats);
+    const right_bound = try relaxationBoundForNode(&right, &jobs[1].result.?, o, dual_stats);
     return .{
         .{ .m = left, .lp = jobs[0].result.?, .lower_bound = left_bound, .relax_tolerance = parent.relax_tolerance, .depth = parent.depth + 1, .serial = serial },
         .{ .m = right, .lp = jobs[1].result.?, .lower_bound = right_bound, .relax_tolerance = parent.relax_tolerance, .depth = parent.depth + 1, .serial = serial + 1 },
@@ -331,6 +384,7 @@ pub fn solve(original: *const model.Model, o: Options) !Solution {
     }
     var cuts: usize = 0;
     var exact_stats = exact_gmi.Stats{};
+    var dual_stats = rational_dual.Stats{};
     var bound: f64 = model.inf;
     {
         var root = try original.clone(g);
@@ -347,18 +401,44 @@ pub fn solve(original: *const model.Model, o: Options) !Solution {
         const lp_options = relaxationOptions(original, if (o.cuts) .dictionary else .revised);
         var relax = try solveRelaxation(&root, lp_options, null);
         errdefer relax.deinit();
-        if (o.cuts or o.exact_gmi) for (0..o.cut_rounds) |_| {
-            var added: usize = if (o.cuts) try mixedCuts(&root, &relax, 8) else 0;
-            // Preserve legacy behavior; exact compilation needs a frozen epoch.
-            // If legacy separation changed rows, retry exact on the fresh LP.
-            if (o.exact_gmi and added == 0) added = try exact_gmi.separate(&root, &relax, 8, o.exact_gmi_options, &exact_stats);
+        if (o.cuts) for (0..o.cut_rounds) |_| {
+            const added = try mixedCuts(&root, &relax, 8);
             if (added == 0) break;
             cuts += added;
             const fresh = try solveRelaxation(&root, lp_options, null);
             relax.deinit();
             relax = fresh;
         };
-        const root_bound = try relaxationBound(&root, &relax);
+        if (o.exact_gmi and o.exact_gmi_max_rounds > 0) {
+            const gmi_start = gmiClockNow(o.exact_gmi_options);
+            for (0..o.exact_gmi_max_rounds) |round| {
+                if (relax.status != .optimal or isIntegral(&root, &relax)) break;
+                if (round > 0 and round >= o.max_nodes) {
+                    exact_stats.stopped_budget += 1;
+                    break;
+                }
+                if (o.exact_gmi_options.max_time_ns) |budget_ns| {
+                    if (o.exact_gmi_options.clock != null and gmiElapsed(o.exact_gmi_options, gmi_start) >= budget_ns) {
+                        exact_stats.stopped_budget += 1;
+                        break;
+                    }
+                }
+                const remaining = o.exact_gmi_options.max_total_cuts -| exact_stats.admitted;
+                const limit = @min(o.exact_gmi_options.max_cuts_per_round, remaining);
+                if (limit == 0) {
+                    exact_stats.stopped_budget += 1;
+                    break;
+                }
+                exact_stats.rounds += 1;
+                const added = try exact_gmi.separate(&root, &relax, limit, o.exact_gmi_options, &exact_stats);
+                if (added == 0) break;
+                cuts += added;
+                const fresh = try solveRelaxation(&root, lp_options, null);
+                relax.deinit();
+                relax = fresh;
+            }
+        }
+        const root_bound = try relaxationBoundForNode(&root, &relax, o, &dual_stats);
         try queue.append(g, .{ .m = root, .lp = relax, .lower_bound = root_bound, .relax_tolerance = lp_options.tolerance, .depth = 0, .serial = 0 });
     }
     const x = try g.alloc(f64, original.variables.items.len);
@@ -373,8 +453,9 @@ pub fn solve(original: *const model.Model, o: Options) !Solution {
     const observations = try g.alloc(usize, x.len);
     defer g.free(observations);
     @memset(observations, 0);
-    var result = try search(original, o, g, &queue, x, &incumbent, &bound, &nodes, &serial, costs, observations, cuts);
+    var result = try search(original, o, g, &queue, x, &incumbent, &bound, &nodes, &serial, costs, observations, cuts, &dual_stats);
     result.exact_gmi_stats = exact_stats;
+    result.exact_dual_stats = dual_stats;
     return result;
 }
 fn record(original: *const model.Model, candidate: []const f64, _: f64, x: []f64, incumbent: *f64) bool {
@@ -510,7 +591,7 @@ fn dive(node: *const Node, original: *const model.Model, o: Options, x: []f64, i
         lp = next;
     }
 }
-fn search(original: *const model.Model, o: Options, g: Allocator, queue: *std.ArrayList(Node), x: []f64, incumbent: *f64, bound: *f64, nodes: *usize, serial: *usize, costs: []f64, observations: []usize, cuts: usize) !Solution {
+fn search(original: *const model.Model, o: Options, g: Allocator, queue: *std.ArrayList(Node), x: []f64, incumbent: *f64, bound: *f64, nodes: *usize, serial: *usize, costs: []f64, observations: []usize, cuts: usize, dual_stats: *rational_dual.Stats) !Solution {
     var status: Status = .optimal;
     while (queue.items.len > 0) {
         var best: usize = 0;
@@ -583,7 +664,41 @@ fn search(original: *const model.Model, o: Options, g: Allocator, queue: *std.Ar
                 // an opt-in incumbent heuristic, not a weaker numerical gate.
                 if (!recorded and o.exact_gmi and repaired.status == .optimal)
                     recorded = try recordContinuousNeighbors(original, repaired.x, x, incumbent);
+                if (!recorded and o.exact_dual_bound and allIntegersFixed(&node.m, rounded)) {
+                    if (repaired.status == .infeasible) {
+                        if (rational_dual.certifyInfeasibleLp(g, &node.m, &repaired, o.exact_dual_options, dual_stats)) |*f_const| {
+                            var f = f_const.*;
+                            defer f.deinit();
+                            if (try f.verify(&node.m)) continue;
+                        } else |err| {
+                            if (err == error.OutOfMemory) return err;
+                        }
+                    } else if (repaired.status == .optimal) {
+                        if (rational_dual.certifyLp(g, &node.m, &repaired, o.exact_dual_options, dual_stats)) |*exact_const| {
+                            var exact = exact_const.*;
+                            defer exact.deinit();
+                            if (try exact.verify(&node.m)) {
+                                node.lower_bound = @max(node.lower_bound, exact.lower_bound);
+                                if (closesGap(node.lower_bound, incumbent.*, o.tolerance)) {
+                                    bound.* = @min(bound.*, node.lower_bound);
+                                    continue;
+                                }
+                            }
+                        } else |err| {
+                            if (err == error.OutOfMemory) return err;
+                        }
+                    }
+                }
                 if (!recorded) return error.IntegralRelaxationNumericalFailure;
+                if (!closesGap(node.lower_bound, incumbent.*, o.tolerance) and o.exact_dual_bound and allIntegersFixed(&node.m, rounded) and repaired.status == .optimal) {
+                    if (rational_dual.certifyLp(g, &node.m, &repaired, o.exact_dual_options, dual_stats)) |*exact_const| {
+                        var exact = exact_const.*;
+                        defer exact.deinit();
+                        if (try exact.verify(&node.m)) node.lower_bound = @max(node.lower_bound, exact.lower_bound);
+                    } else |err| {
+                        if (err == error.OutOfMemory) return err;
+                    }
+                }
                 // Never close an integral-looking node using a merely tolerant
                 // LP objective. Its rigorous lower bound must close the gap.
                 if (!closesGap(node.lower_bound, incumbent.*, o.tolerance)) return error.UncertifiedRelaxationBound;
@@ -596,7 +711,7 @@ fn search(original: *const model.Model, o: Options, g: Allocator, queue: *std.Ar
             bound.* = @min(bound.*, node.lower_bound);
             break;
         }
-        var pair = try children(&node, chosen.?, o, serial.*);
+        var pair = try children(&node, chosen.?, o, serial.*, dual_stats);
         var owned = true;
         defer if (owned) for (&pair) |*n| n.deinit();
         nodes.* += 2;
@@ -612,7 +727,7 @@ fn search(original: *const model.Model, o: Options, g: Allocator, queue: *std.Ar
             candidates += 1;
             var trial: [2]Node = undefined;
             if (!same) {
-                trial = try children(&node, j, o, serial.*);
+                trial = try children(&node, j, o, serial.*, dual_stats);
                 nodes.* += 2;
                 serial.* += 2;
             }

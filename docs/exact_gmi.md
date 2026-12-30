@@ -1,4 +1,4 @@
-# Opt-in Exact Root GMI (`extremum.exact_gmi`, v0.1.3)
+# Opt-in Exact Root GMI (`extremum.exact_gmi`, v0.1.3 / v0.1.4 multi-round)
 
 `extremum.exact_gmi` compiles checked rational root Gomory mixed-integer (GMI)
 cuts from a verified root LP basis and admits only exact, source-verified
@@ -87,6 +87,35 @@ integrality check, and outward upper-bound objective check as any other
 incumbent. This is a bounded heuristic, **not** a feasibility tolerance waiver
 or an exact rational primal solver; it never weakens lower bounds or closes an
 uncertified node. Default `exact_gmi = false` behavior is unchanged.
+
+## Bounded Multi-Round Root Separation (v0.1.4)
+
+`milp.Options.exact_gmi_max_rounds` (default `1`) allows up to
+`exact_gmi_max_rounds` root cut-and-resolve rounds when `exact_gmi = true`
+(keeping `exact_gmi = false` default-off and bit-identical to v0.1.3).
+
+After each atomically verified cut batch is committed to `root`, the root LP is
+re-solved from scratch. Each round's exact cuts are derived from the current
+exact canonical matrix (whose prior exact GMI rows have verified exact shifted
+RHS values) with every slack — including prior cut slacks — conservatively
+treated as continuous, preserving strict validity for the original integer
+feasible set `P_I` by induction. Every incumbent is still verified at zero
+tolerance against the original source `Model`.
+
+The root loop stops cleanly as soon as any of the following holds:
+
+1. No further valid violated exact cut is admitted (`added == 0`);
+2. The re-solved root LP is no longer `.optimal` (e.g. becomes `.infeasible`);
+3. All integer/binary variables in the root LP solution are exact integers;
+4. Any budget is hit: round cap (`exact_gmi_max_rounds`), cut cap
+   (`exact_gmi.Options.max_total_cuts` / `max_cuts_per_round`), time cap
+   (`exact_gmi.Options.max_time_ns` when `clock != null`), or node budget
+   (`round >= max_nodes` for `round > 0`).
+
+`Stats.rounds` records executed exact rounds, `Stats.stopped_budget` records
+budget stops, and `Stats.peak_payload_bytes` accounts for staged rows
+(`pending_bytes + pending.capacity * @sizeOf(model.Row)`) even when a later
+proof hits `no_violation`.
 
 ## Known Limitations
 

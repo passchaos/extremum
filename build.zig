@@ -23,4 +23,10 @@ pub fn build(b: *std.Build) void {
     b.step("example-exact-gmi", "Run an ordinary public exact GMI consumer").dependOn(&b.addRunArtifact(exact_example).step);
     const basis_example = b.addExecutable(.{ .name = "extremum-rational-basis-example", .root_module = b.createModule(.{ .root_source_file = b.path("examples/rational_basis.zig"), .target = target, .optimize = optimize, .imports = &.{.{ .name = "extremum", .module = mod }} }) });
     b.step("example-rational-basis", "Run an ordinary public extremum.rational_basis consumer").dependOn(&b.addRunArtifact(basis_example).step);
+    const dual_example = b.addExecutable(.{ .name = "extremum-rational-dual-example", .root_module = b.createModule(.{ .root_source_file = b.path("examples/rational_dual.zig"), .target = target, .optimize = optimize, .imports = &.{.{ .name = "extremum", .module = mod }} }) });
+    b.step("example-rational-dual", "Run an ordinary public extremum.rational_dual consumer").dependOn(&b.addRunArtifact(dual_example).step);
+    const v014_bench = b.addExecutable(.{ .name = "extremum-v014-bench", .root_module = b.createModule(.{ .root_source_file = b.path("bench/v014.zig"), .target = target, .optimize = optimize, .imports = &.{.{ .name = "extremum", .module = mod }} }) });
+    const run_v014 = b.addRunArtifact(v014_bench);
+    if (b.args) |args| run_v014.addArgs(args);
+    b.step("bench-v014", "Measure v0.1.4 exact dual bound and multi-round root GMI").dependOn(&run_v014.step);
 }

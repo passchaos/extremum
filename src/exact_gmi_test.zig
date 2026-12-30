@@ -801,3 +801,162 @@ fn neighborRegression(a: std.mem.Allocator, comptime id: usize) !void {
 test "exact GMI continuous-neighbor repair preserves strict source feasibility" {
     inline for (.{ 45, 63, 81 }) |id| try neighborRegression(g, id);
 }
+
+test "peak_payload_bytes accounts for staged rows even when a later proof hits no_violation" {
+    // Two independent integer variables: var 0 has fractional LP value 7/9 (violated cut staged),
+    // var 1 has fractional LP value 7/9 as well, then we perturb lp.x[1] slightly inside the cut
+    // (still non-integer so compile runs, but no_violation triggers on var 1) to verify peak_payload_bytes
+    // includes pending_bytes + pending.capacity * @sizeOf(model.Row) even on the no_violation path.
+    var m = model.Model.init(g);
+    defer m.deinit();
+    _ = try m.addInteger(0, 1, -1);
+    _ = try m.addInteger(0, 1, -1);
+    _ = try m.addConstraint(&.{.{ .variable = 0, .coefficient = 9 }}, -model.inf, 7);
+    _ = try m.addConstraint(&.{.{ .variable = 1, .coefficient = 9 }}, -model.inf, 7);
+    var lp = try m.solveLp(.{ .algorithm = .dictionary });
+    defer lp.deinit();
+
+    // First verify normal two-cut separation works, then construct a controlled no_violation on var 1:
+    // The exact cut for var 1 is -x1 >= 0 (i.e. x1 <= 0). Setting lp.x[1] = -0.25 keeps lp.x[1] non-integer
+    // (so separate compiles var 1's proof after staging var 0's cut), while -(-0.25) - 0 = +0.25 >= 0 (no_violation!).
+    // Note: lp.x is NOT checked against lp.proof.x inside context() — only finiteness and length!
+    lp.x[1] = -0.25;
+    var c = try eg.context(g, &m, &lp);
+    defer c.deinit();
+    var p1_stats = eg.Stats{};
+    var p1 = try eg.compile(&c, 1, .{}, &p1_stats);
+    defer p1.deinit();
+    const without_pending = c.payload() + p1.payload();
+
+    var sep_stats = eg.Stats{};
+    const added = try eg.separate(&m, &lp, 8, .{}, &sep_stats);
+    try std.testing.expectEqual(@as(usize, 1), added);
+    try std.testing.expectEqual(@as(usize, 1), sep_stats.no_violation);
+    // Staged row 0 has 1 Term plus pending.capacity >= 1 Row entries, strictly larger than without_pending.
+    try std.testing.expect(sep_stats.peak_payload_bytes >= without_pending + @sizeOf(model.Term) + @sizeOf(model.Row));
+}
+
+fn multiRoundTriangle(a: std.mem.Allocator) !model.Model {
+    // Steep triangle: x0, x1 integer in [0, 4]:
+    //   -14*x0 + 2*x1 <= 1
+    //    14*x0 + 2*x1 <= 15
+    // Only integer points: (0,0) and (1,0), so min -x1 has exact optimum 0.
+    // Round 0 LP optimum: (0.5, 4) -> Round 1 exact GMI gives x1 <= 0.5 -> Round 2 gives x1 <= 0!
+    var m = model.Model.init(a);
+    errdefer m.deinit();
+    _ = try m.addInteger(0, 4, 0);
+    _ = try m.addInteger(0, 4, -1);
+    _ = try m.addConstraint(&.{ .{ .variable = 0, .coefficient = -14 }, .{ .variable = 1, .coefficient = 2 } }, -model.inf, 1);
+    _ = try m.addConstraint(&.{ .{ .variable = 0, .coefficient = 14 }, .{ .variable = 1, .coefficient = 2 } }, -model.inf, 15);
+    return m;
+}
+
+test "bounded multi-round root exact GMI tightens rank-2 triangle across multiple rounds" {
+    var m = try multiRoundTriangle(g);
+    defer m.deinit();
+
+    var one_round = try m.solveMilp(.{ .cuts = false, .exact_gmi = true, .exact_gmi_max_rounds = 1, .pump_iterations = 0, .strong_candidates = 0 });
+    defer one_round.deinit();
+    try std.testing.expectEqual(.optimal, one_round.status);
+    try std.testing.expectEqual(@as(f64, 0), one_round.objective);
+    try std.testing.expect(milp.feasible(&m, one_round.x, 0, true));
+    try std.testing.expectEqual(@as(usize, 1), one_round.exact_gmi_stats.rounds);
+    try std.testing.expect(one_round.nodes > 1);
+
+    for ([_]usize{ 1, 4 }) |threads| {
+        var multi = try m.solveMilp(.{ .cuts = false, .threads = threads, .exact_gmi = true, .exact_gmi_max_rounds = 4, .exact_dual_bound = true, .pump_iterations = 0, .strong_candidates = 0 });
+        defer multi.deinit();
+        try std.testing.expectEqual(.optimal, multi.status);
+        try std.testing.expectEqual(@as(f64, 0), multi.objective);
+        try std.testing.expectEqual(@as(f64, 0), multi.best_bound);
+        try std.testing.expect(milp.feasible(&m, multi.x, 0, true));
+        try std.testing.expect(multi.exact_gmi_stats.rounds >= 2);
+        try std.testing.expect(multi.exact_gmi_stats.rounds <= 4);
+        try std.testing.expectEqual(@as(usize, 1), multi.nodes);
+        try std.testing.expect(multi.exact_dual_stats.dual_certified > 0);
+    }
+
+    // Default-off mode leaves exact_gmi_stats and exact_dual_stats zeroed.
+    var off = try m.solveMilp(.{ .cuts = false, .exact_gmi = false, .exact_gmi_max_rounds = 4, .exact_dual_bound = false, .pump_iterations = 0, .strong_candidates = 0 });
+    defer off.deinit();
+    try std.testing.expectEqual(.optimal, off.status);
+    try std.testing.expectEqual(@as(usize, 0), off.exact_gmi_stats.rounds);
+    try std.testing.expectEqual(@as(usize, 0), off.exact_gmi_stats.admitted);
+    try std.testing.expectEqual(@as(usize, 0), off.exact_dual_stats.dual_certified);
+}
+
+test "multi-round root exact GMI stops cleanly on infeasibility and cut/time/node budgets" {
+    // 1. Integer-infeasible polytope whose LP is initially feasible:
+    //    x0, x1 integer in [0, 1]; 2*x0 + 2*x1 = 1 -> LP has (0.5, 0) feasible, integer set is EMPTY!
+    var inf_m = model.Model.init(g);
+    defer inf_m.deinit();
+    _ = try inf_m.addBinary(0);
+    _ = try inf_m.addBinary(0);
+    _ = try inf_m.addConstraint(&.{ .{ .variable = 0, .coefficient = 2 }, .{ .variable = 1, .coefficient = 2 } }, 1, 1);
+    var inf_sol = try inf_m.solveMilp(.{ .cuts = false, .exact_gmi = true, .exact_gmi_max_rounds = 4, .exact_dual_bound = true });
+    defer inf_sol.deinit();
+    try std.testing.expectEqual(.infeasible, inf_sol.status);
+    try std.testing.expect(inf_sol.exact_gmi_stats.admitted > 0);
+    try std.testing.expectEqual(@as(usize, 1), inf_sol.nodes);
+    try std.testing.expect(inf_sol.exact_dual_stats.farkas_certified > 0);
+
+    // 2. Cut budget stops multi-round cleanly.
+    var tri = try multiRoundTriangle(g);
+    defer tri.deinit();
+    var cut_capped = try tri.solveMilp(.{ .cuts = false, .exact_gmi = true, .exact_gmi_max_rounds = 5, .exact_gmi_options = .{ .max_total_cuts = 1, .max_cuts_per_round = 1 }, .pump_iterations = 0, .strong_candidates = 0 });
+    defer cut_capped.deinit();
+    try std.testing.expectEqual(.optimal, cut_capped.status);
+    try std.testing.expectEqual(@as(usize, 1), cut_capped.exact_gmi_stats.admitted);
+    try std.testing.expect(cut_capped.exact_gmi_stats.stopped_budget > 0);
+
+    // 3. Time budget stops multi-round cleanly using a synthetic deterministic clock.
+    const TickClock = struct {
+        ticks: i128 = 0,
+        fn now(raw: *anyopaque) i128 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.ticks += 100;
+            return self.ticks;
+        }
+    };
+    var clk = TickClock{};
+    var time_capped = try tri.solveMilp(.{
+        .cuts = false,
+        .exact_gmi = true,
+        .exact_gmi_max_rounds = 5,
+        .exact_gmi_options = .{ .clock = .{ .context = &clk, .now = TickClock.now }, .max_time_ns = 150 },
+        .pump_iterations = 0,
+        .strong_candidates = 0,
+    });
+    defer time_capped.deinit();
+    try std.testing.expectEqual(.optimal, time_capped.status);
+    try std.testing.expectEqual(@as(usize, 1), time_capped.exact_gmi_stats.rounds);
+    try std.testing.expect(time_capped.exact_gmi_stats.stopped_budget > 0);
+
+    // 4. Node budget stops multi-round cleanly.
+    var node_capped = try tri.solveMilp(.{
+        .cuts = false,
+        .max_nodes = 1,
+        .exact_gmi = true,
+        .exact_gmi_max_rounds = 5,
+        .pump_iterations = 0,
+        .strong_candidates = 0,
+    });
+    defer node_capped.deinit();
+    try std.testing.expectEqual(.node_limit, node_capped.status);
+    try std.testing.expectEqual(@as(usize, 1), node_capped.exact_gmi_stats.rounds);
+    try std.testing.expect(node_capped.exact_gmi_stats.stopped_budget > 0);
+}
+
+fn oomMultiRoundGmi(a: std.mem.Allocator) !void {
+    var m = try multiRoundTriangle(a);
+    defer m.deinit();
+    var s = try m.solveMilp(.{ .cuts = false, .exact_gmi = true, .exact_gmi_max_rounds = 3, .exact_dual_bound = true, .pump_iterations = 0, .strong_candidates = 0 });
+    defer s.deinit();
+    try std.testing.expectEqual(.optimal, s.status);
+    try std.testing.expectEqual(@as(f64, 0), s.objective);
+    try std.testing.expectEqual(@as(usize, 1), s.nodes);
+}
+
+test "exhaustive OOM bounded multi-round root exact GMI with exact dual bound" {
+    try std.testing.checkAllAllocationFailures(g, oomMultiRoundGmi, .{});
+}

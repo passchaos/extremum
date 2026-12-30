@@ -15,8 +15,10 @@ const Allocator = std.mem.Allocator;
 /// Value-level source changes are detected by separate after all observations;
 /// source drift discards the entire batch. Concurrent access is not supported.
 pub const Clock = struct { context: *anyopaque, now: *const fn (*anyopaque) i128 };
-pub const Options = struct { max_structural: usize = 128, clock: ?Clock = null };
+pub const Options = struct { max_structural: usize = 128, clock: ?Clock = null, max_cuts_per_round: usize = 8, max_total_cuts: usize = 64, max_time_ns: ?u64 = null };
 pub const Stats = struct {
+    rounds: usize = 0,
+    stopped_budget: usize = 0,
     attempted: usize = 0,
     recovered: usize = 0,
     compiled: usize = 0,
@@ -398,6 +400,7 @@ pub fn separate(m: *model.Model, lp: *const model.LpSolution, limit: usize, opti
             return err;
         };
         defer proof.deinit();
+        stats.peak_payload_bytes = @max(stats.peak_payload_bytes, c.payload() + proof.payload() + pending_bytes + pending.capacity * @sizeOf(model.Row));
         const verify_start = stamp(options);
         if (!try proof.verify(&c, &c.source)) return error.InvalidProof;
         stats.verify_ns += elapsed(options, verify_start);

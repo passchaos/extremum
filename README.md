@@ -1,4 +1,4 @@
-# extremum 0.1.3
+# extremum 0.1.4
 
 **MILP safety erratum:** do not rely on v0.1.0 (`6fa047f`) MILP results.
 Independent adversarial review found an invalid cover cut from rounded sums,
@@ -158,6 +158,52 @@ See [API, algebra and limits](docs/exact_gmi.md) and
 Explicit numerical failures remain part of the supported fail-closed contract;
 no industrial-completeness or exact MILP proof-trace claim is made.
 
+## Opt-in exact-rational dual bounds, Farkas certification & multi-round GMI (v0.1.4)
+
+`extremum.rational_dual` adds checked `i128` exact-rational LP dual lower-bound
+and Farkas infeasibility certification directly against linear `Model` instances,
+with exact sense handling for both `.minimize` and `.maximize` and tight outward
+binary64 enclosures. Every certification call snapshots `Model` before any
+`Clock.now` callback and verifies `matches(m)` after the final callback; `verify`
+replays all checks allocation-free against the live `Model`. Non-linear,
+non-finite, singular, overflowed, invalid-sign, or unbounded reduced-cost inputs
+fail closed.
+
+`milp.Options` adds two default-off / backwards-compatible knobs (default
+`exact_gmi = false, exact_dual_bound = false` remains bit-for-bit identical to
+published v0.1.3):
+
+- `exact_dual_bound: bool = false`: combines node/root lower bounds with
+  `rational_dual.certifyLp` (recovering exact bounds when non-dyadic duals like
+  `1/5` or `1/9` on unbounded variables cause floating `relaxationBound` to return
+  `-inf` / `UncertifiedRelaxationBound` or fail to prune an integral branch with
+  `IntegralRelaxationNumericalFailure`), and certifies infeasible node relaxations
+  via `rational_dual.certifyInfeasibleLp` without ever weakening zero-tolerance
+  source feasibility.
+- `exact_gmi_max_rounds: usize = 1`: when `exact_gmi = true`, allows bounded
+  multi-round root cut-and-resolve loops stopping cleanly on no violated cuts,
+  infeasibility, integrality, or round/cut/time/node budgets.
+
+```sh
+$ZIG build example-rational-dual -Doptimize=ReleaseSafe
+$ZIG build bench-v014 -Doptimize=ReleaseFast
+```
+
+On the rank-2 steep triangle (`Tri14`), multi-round exact GMI (`4` max rounds)
+closes the root in **2 rounds / 1 node / 0.232 ms** vs **1 round / 3 nodes /
+0.378 ms** and **off / 7 nodes / 0.578 ms**. On K8 (5 process-isolated
+alternating runs), default-off matches published v0.1.3 (`91` nodes, `0` cuts,
+`2,593,136 B` requested peak; `379.029 ms` 1T / `285.896 ms` 4T vs v0.1.3
+`384.457 ms` / `287.449 ms`), and `exact_gmi = true` (`exact_gmi_max_rounds = 1`)
+runs in **19.830 ms (1T)** / **19.806 ms (4T)** (`1` node, `8` cuts). Honest overhead
+disclosure: enabling `exact_dual_bound = true` or multi-round exact GMI is
+**slower** when floating duals already suffice (`K8 exact_dual only`: `408.633 ms`
+vs `371.551 ms`; `Sched4`: `22.719 ms` off -> `26.808 ms` exact dual, `31.195 ms`
+1-round GMI, `40.021 ms` 3-round GMI).
+
+See [`docs/rational_dual.md`](docs/rational_dual.md) and
+[`bench/V014_VERIFICATION.md`](bench/V014_VERIFICATION.md).
+
 ## Modules and implemented algorithms
 
 | Module | v0.1 implementation |
@@ -167,7 +213,8 @@ no industrial-completeness or exact MILP proof-trace claim is made.
 | `presolve.zig` | Conservative FBBT/singleton propagation, integer bound rounding, fixed-variable substitution, constant redundant-row removal, isolated-column diagnostics, primal and row-provenance reconstruction |
 | `certificate.zig` | Standalone LP numerical verification and allocation-free checked i128 rational Farkas, optimality, and primal-ray proof verification |
 | `rational_basis.zig` | Standalone checked-i128 dense/CSR reduced structural-basis recovery, owned projections, exact identity replay and outward binary64 enclosure |
-| `exact_gmi.zig` | Opt-in source-bound root GMI compiler, exact primitive stored rows, full proof replay, atomic batch admission |
+| `exact_gmi.zig` | Opt-in source-bound root GMI compiler, bounded multi-round root loop, exact primitive stored rows, full proof replay, atomic batch admission |
+| `rational_dual.zig` | Opt-in checked-i128 exact LP dual lower bounds (min/max outward rounding) and exact source Farkas infeasibility certification |
 | `milp.zig` | Best-bound or depth-diving queue, reliability/strong probing and pseudocosts, warm child solves, root GMI/MIR/binary-cover separation, rounding/continuous repair, L1 feasibility pump, LP diving, deterministic sibling parallelism |
 | `curvature.zig` | Original-Hessian PSD certification: outward-rounded diagonal dominance or exact dyadic, arbitrary-precision Bareiss elimination; no regularization/sign tolerance |
 | `qp.zig` | Cached sparse-factor ADMM, adaptive rho, column equilibration, QP active-KKT polish, full Euclidean 3D Coulomb cone projection and coupled multi-contact SOCP |
@@ -316,8 +363,12 @@ independent validation. Quadratic/conic models use the Zig builder.
 
 ## Validation
 
-The v0.1.3 solver candidate passes **113/113 tests in Debug, ReleaseSafe and
-ReleaseFast**, including exercised exhaustive OOM paths. Independent rational
+The v0.1.4 solver passes **131/131 tests in Debug, ReleaseSafe and
+ReleaseFast**, including exercised exhaustive OOM paths and 12-class `Clock.now`
+source-mutation controls (see [`bench/V014_VERIFICATION.md`](bench/V014_VERIFICATION.md)
+for the 200-model Python `fractions.Fraction` oracle and paired v0.1.3 comparison).
+Historical v0.1.3 corpus records (`113/113` tests) are retained in
+[`bench/EXACT_GMI_VERIFICATION.md`](bench/EXACT_GMI_VERIFICATION.md). Independent rational
 oracles check full basis equations, GMI coefficients and source integer-fiber
 vertices, rather than treating the solver's own verifier as the oracle.
 
