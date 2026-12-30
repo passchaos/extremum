@@ -1,0 +1,8 @@
+.{
+    .name = .extremum,
+    .version = "0.1.0",
+    .minimum_zig_version = "0.16.0",
+    .fingerprint = 0x1cb3dc9670e9a12a,
+    .dependencies = .{},
+    .paths = .{ "build.zig", "build.zig.zon", "src", "bench", "examples", "README.md" },
+}

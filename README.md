@@ -1,0 +1,261 @@
+# extremum 0.1.0
+
+A standalone, **pure Zig 0.16.0**, CPU mathematical-programming foundation for
+`project-z`. No package dependencies, C ABI, C sources, headers, or libraries.
+The exported module is `extremum`; the installed executable is
+`zig-out/bin/extremum`. Nothing in this package imports or modifies sibling repos.
+
+**Maturity:** a tested v0.1 numerical solver, not an industrial replacement for
+HiGHS/CBC/OSQP/Clarabel. The limitations below are part of its API contract. No
+head-to-head superiority or production-scale global-proof claim is made.
+
+## Build and run
+
+Use the working toolchain (the `~/.local/bin/zig` shim on this host is broken):
+
+```sh
+ZIG=/nav_env/tmp/opencode/zig-aarch64-linux-0.16.0/zig
+$ZIG build test --summary all
+$ZIG build test -Doptimize=ReleaseSafe --summary all
+$ZIG build -Doptimize=ReleaseSafe
+./zig-out/bin/extremum --version
+./zig-out/bin/extremum solve examples/linear.mps
+./zig-out/bin/extremum solve examples/knapsack.lp
+$ZIG build bench -Doptimize=ReleaseFast
+```
+
+The default build installs only the pure Zig CLI, not a native library. Consumers
+add this package as a Zig module and import `extremum`. `build.zig.zon` has an
+empty `.dependencies = .{}`. The benchmark is opt-in and performs no GPU work.
+
+## Model API
+
+All storage belongs to the supplied allocator. Models and returned solutions
+must be `deinit`ed. No result borrows parser input. Variable and constraint IDs
+are zero-based. Bounds may be infinite; coefficients must be finite. Inconsistent
+finite bounds are accepted as an infeasible optimization problem.
+
+```zig
+const ex = @import("extremum");
+var m = ex.Model.init(allocator);
+defer m.deinit();
+const x = try m.addVar(0, ex.model.inf, -3);
+const y = try m.addVar(0, ex.model.inf, -2);
+_ = try m.addConstraint(&.{
+    .{ .variable = x, .coefficient = 1 },
+    .{ .variable = y, .coefficient = 1 },
+}, -ex.model.inf, 4);
+_ = try m.addConstraint(&.{.{ .variable = x, .coefficient = 1 }},
+    -ex.model.inf, 2);
+var solution = try m.solveLp(.{});
+defer solution.deinit();
+// status=optimal, objective=-10, x=(2,2).
+if (!solution.verify(1e-7)) return error.UnverifiedSolution;
+```
+
+Other entry points:
+
+- `addBinary(cost)`, `addInteger(lower, upper, cost)`;
+- `setObjective(costs)` for minimization;
+- `setQuadratic(entries)` for **symmetric** P in `0.5 x'Px + q'x`;
+- `addSecondOrderCone(normal, tangent1, tangent2, mu)` for
+  `sqrt(tangent1^2 + tangent2^2) <= mu * normal`;
+- `solveMilp(options)`, `solveQp(options)`, `solveSocp(options)`;
+- `solveLpWarm(options, &previous.proof.basis.?)`, after incremental bound changes.
+
+MPS/LP maximization objectives are normalized to minimization internally. The
+model's `objective_sense` records the source sense; solver `objective`/`best_bound`
+are normalized values. The CLI restores the source objective sign for display.
+
+`LpSolution.x/y/rc` are in original coordinates. Its owned `canonical` and `proof`
+retain the transformed problem, canonical primal/dual, Farkas multiplier, or ray
+for independent verification. `verify` authenticates finite original x/y/rc and
+objective fields against an owned source snapshot, then checks source feasibility,
+source-coordinate bound duals/Farkas/ray conditions and the canonical witness.
+`verify` is LP-only and rejects a source snapshot containing quadratic terms or
+second-order cones, including nonlinear metadata added after the solve.
+`verifyCanonical` is explicitly canonical-only: it does not prove source equivalence
+or authenticate public original-coordinate fields. The model and simplex APIs
+fail with `UncertifiedSolution` rather than return an unverified claimed status.
+`rc` uses original row duals; bound dual effects
+are implicit in its sign. Reconstruct an original recession direction with
+`solution.canonical.reconstruct(allocator, solution.proof.ray, true)`.
+
+## Modules and implemented algorithms
+
+| Module | v0.1 implementation |
+|---|---|
+| `sparse.zig` | CSC/CSR, coalesced triplets, linear-time transpose, SpMV, contiguous column/row slices; threshold Markowitz LU; product-form rank-one eta updates and automatic refactor; exact minimum-degree symbolic ordering and sparse-factor LDLᵀ |
+| `simplex.zig`, `revised.zig` | Default two-phase sparse revised primal simplex; warm revised dual reoptimization; Devex reference-weight updates, optional recomputed primal steepest-edge pricing, Harris feasibility window, Bland mode/tie breaking; dense dictionary reference/fallback and snapshots |
+| `presolve.zig` | Conservative FBBT/singleton propagation, integer bound rounding, fixed-variable substitution, constant redundant-row removal, isolated-column diagnostics, primal and row-provenance reconstruction |
+| `certificate.zig` | Standalone LP numerical verification and allocation-free checked i128 rational Farkas, optimality, and primal-ray proof verification |
+| `milp.zig` | Best-bound or depth-diving queue, reliability/strong probing and pseudocosts, warm child solves, root GMI/MIR/binary-cover separation, rounding/continuous repair, L1 feasibility pump, LP diving, deterministic sibling parallelism |
+| `curvature.zig` | Original-Hessian PSD certification: outward-rounded diagonal dominance or exact dyadic, arbitrary-precision Bareiss elimination; no regularization/sign tolerance |
+| `qp.zig` | Cached sparse-factor ADMM, adaptive rho, column equilibration, QP active-KKT polish, full Euclidean 3D Coulomb cone projection and coupled multi-contact SOCP |
+| `model.zig`, `mps.zig`, `cli.zig` | Owned ergonomic model, MPS/linear CPLEX LP parsing, standalone file-solving CLI |
+
+Factorizations use **dense numeric/symbolic workspaces** but store sparse factors;
+triangular solves use factor nonzeros and eta vectors. This is not yet a fully
+sparse-workspace multifrontal/supernodal implementation. The dense dictionary is
+used for root GMI separation; sparse revised solving is the public default.
+
+Warm snapshots include an A/c signature, dimensions, basis, and row orientation.
+Only RHS/bounds may change; incompatible snapshots are ignored and solved cold.
+Changing a bound from infinite to finite may change canonical dimensions and
+therefore invalidate the snapshot. No aliased mutable model is shared by workers.
+
+### E-graph DAG extraction
+
+`milp.DagExtractionMilp.encode/solve` accepts arbitrary cyclic eclass interaction
+graphs, with no treewidth cap. It encodes active classes, exactly one enode per
+active class, child closure, and big-M topological levels for acyclicity. Enode
+costs must be finite and nonnegative. Inputs need not outlive the returned model.
+
+Tests and benchmarks use a K8 interaction graph (treewidth **7 > 6**) and compare
+against exhaustive leaf/cyclic choices. This proves those synthetic instances,
+not arbitrary external e-graphs or an integration with the sibling `egraph` API.
+
+### Determinism and parallelism
+
+`threads=1` and `threads=4` have identical objective and relaxation-node counts in
+actual branching tests and the no-cut cyclic-DAG benchmark. Queue/probing/pruning
+order is serial and deterministic. `threads>1` currently enables **two concurrent
+sibling relaxation workers**, not a four-worker work-stealing search. A
+thread-safe allocator is required when parallelism is enabled. `nodes` counts
+relaxation evaluations, including discarded strong probes. Node limits are soft
+relaxation budgets and return `node_limit`, not a false optimal result.
+
+### QP curvature guarantee
+
+Before scaling or adding ADMM's numerical regularization, `curvature.zig`
+certifies the **original assembled finite f64 Hessian** as a real PSD matrix.
+The builder first coalesces duplicate Hessian entries exactly; cancellation
+cannot erase negative curvature. Non-representable coalesced coefficients fail
+closed instead of silently rounding the source Hessian.
+There is no diagonal shift and no curvature sign tolerance. Exact symmetry is
+required; tiny asymmetry is rejected, not silently symmetrized. A sufficient
+Gershgorin test sums absolute off-diagonals with outward rounding in strict IEEE
+mode. If that cannot certify PSD, the exact dyadic values are converted to
+arbitrary-precision integers and symmetric fraction-free Bareiss elimination
+classifies PSD, including singular/rank-deficient and zero-curvature matrices.
+Negative pivots or a zero-diagonal/nonzero residual block are `NonConvex`; a
+failed exact division is `UncertifiedCurvature`. OOM propagates rather than
+returning an uncertified optimal result. Nonfinite ADMM iterates/residuals cannot
+trigger convergence; nonrepresentable output/objective values are `NumericOverflow`. Exact elimination can be expensive for
+large dense non-diagonally-dominant Hessians. This certifies curvature, not the
+numerical ADMM solution or an exact QP optimality proof.
+
+Adversarial tests reject tiny negative diagonals down to the smallest subnormal,
+tiny off-diagonal indefinite matrices and one-ULP negative-curvature cases with
+scaling both on and off. Legitimate PSD/zero-curvature problems, including
+nontrivial linear and singular quadratic objectives, remain supported. Exact
+curvature is cross-checked against exhaustive 2x2 and seeded 3x3 principal-minor
+oracles, with separate exhaustive OOM tests for exact multi-word elimination.
+
+## Trusted certificate kernel
+
+`src/certificate.zig` is **329 lines**, imports only `std`, and has no dependency
+on model construction, presolve, simplex, MILP, or QP. Its problem convention is:
+
+```
+minimize c'x    subject to Ax <= b, x >= 0
+```
+
+- Numerical optimality: primal feasibility, `y <= 0`, `A'y <= c`, and strong duality.
+- Farkas: `y >= 0`, `A'y >= 0`, `b'y < 0`.
+- Unboundedness: a feasible base point and `ray >= 0`, `A ray <= 0`, `c' ray < 0`.
+- Exact checkers use reduced checked i128 rationals, no floating tolerance and no
+  allocations. Invalid rationals, arithmetic overflow, and zero denominators
+  fail closed. The supported domain excludes `minInt(i128)` and does **not** have
+  arbitrary-precision fallback. `exactFarkas` is directly usable for lemma-style
+  QF_LRA/QF_LIA replay after encoding free variables as positive/negative parts.
+
+**Floating checks are numerical evidence, not formal proofs.** The numerical
+kernel now uses an allocation-free exact binary product accumulator: dot signs
+retain cancellation and underflow terms, recession/Farkas signs are never relaxed
+by tolerance, an unbounded ray requires a zero-tolerance feasible base, and relative-gap
+comparisons cannot accept Inf <= Inf. Optimality
+still has the caller's numerical feasibility/gap tolerance. Solver multiplier
+repair/reconstruction is accepted only after independent strict checks against
+the unchanged problem; an uncertified warm claim is retried cold or rejected.
+Exact certificates must be supplied/reconstructed by the client; no approximate
+multiplier or changed input is silently presented as a rational source proof.
+Every inequality,
+including variable bounds, must be included in the canonical proof problem.
+**Exact replay of canonical data also requires exact source-to-canonical
+equivalence**; a proof of altered/coalesced/rounded canonical data is not a proof
+of the original source. Duplicate row/objective/sparse/Hessian coefficients use
+stable exact accumulation; if their exact sum cannot be represented in f64, the
+builder/parser reports `UnrepresentableCoefficient`. Shifted RHS and objective
+sums round once and reject nonfinite reconstruction; the full source verifier
+independently checks the resulting original status rather than trusting that
+rounding preserved the source problem. Its fixed source-bound accumulator can
+fail closed on extreme triple-product exponents. Do not bypass builder validation
+by directly mutating internal coefficient arrays. The kernel certifies LPs only,
+not a complete branch-and-cut proof trace.
+
+## Parsers
+
+MPS accepts whitespace-separated free and common fixed-field records: ROWS,
+COLUMNS, integer MARKERs, RHS, RANGES, OBJSENSE, and LO/UP/FX/FR/MI/PL/BV/LI/UI
+bounds. The first RHS/range set is selected. LP accepts linear Minimize/Maximize,
+named rows, equality/inequality/ranged rows, signed/exponent coefficients, Bounds,
+free variables, Generals, Binaries, and backslash line comments.
+
+These are **linear format subsets**, not all extensions of the commercial
+formats. No quadratic/SOS/semi-continuous parser, MPS blank-name continuation,
+compressed files, or CPLEX indicator constraints. Unsupported features are
+rejected where recognized; do not feed unrestricted vendor dialects without
+independent validation. Quadratic/conic models use the Zig builder.
+
+## Validation
+
+Latest verification: **61/61 Debug tests and 61/61 ReleaseSafe tests pass**,
+including the exercised exhaustive OOM paths, with no reported leaks. The
+ReleaseSafe installed CLI passes version, optimal MPS/MILP, infeasible, and
+unbounded smoke checks. Formatting, `git diff --check`, certificate line count,
+and ReleaseFast benchmark assertions all pass.
+
+Debug and ReleaseSafe tests use `std.testing.allocator` with leak checking. The
+suite includes exact/f64 certificate tampering, sparse transpose/slices/LU eta/
+LDL, fixed/bound/free/empty LPs, two-phase and warm dual feasibility, Beale cycling,
+Klee–Minty, a sparse coupled degeneracy LP, **200 seeded LPs** versus exhaustive
+vertex oracles for both engines, **80 seeded binary programs** versus brute force,
+knapsack/set cover/scheduling/mixed MILP, K8 cyclic extraction, analytical convex
+QP and 3D coupled-cone KKT oracles, adaptive rho, parsers, and actual parallel parity.
+
+`std.testing.checkAllAllocationFailures` exhaustively injects OOM at every
+allocation along LP parsing/canonicalization/warm/cold/presolve paths, artificial
+phases, sparse factor/update/refactor paths, strong probing/queue/pump paths, root
+cuts, DAG encoding, ADMM/KKT/cones, and adaptive-factor replacement. This is
+exhaustive for these exercised paths, **not all possible solver inputs**.
+
+Measured synthetic ReleaseFast timings and residuals are in
+[`bench/RESULTS.md`](bench/RESULTS.md). Benchmarks abort if status, analytical
+oracle, integrality, certificate, or required residual checks fail. Timings are
+single-run solve-only wall times, not cross-solver performance comparisons.
+
+## Remaining industrial work (not claimed complete)
+
+- A genuine Forrest–Tomlin LU update (etas here are product-form), fully sparse
+  factorization workspaces, AMD approximation, and 2x2 indefinite LDL pivots.
+- Full bounded-variable dual steepest-edge pricing/BFRT, perturbation and advanced
+  anti-degeneracy; current warm dual uses Devex-style weights, not full DSE.
+- Singleton-column structural elimination and general redundant-row detection.
+  `presolve.Result.dual` restores **row provenance only**. It does not undo the
+  dual contribution of a newly tightened bound; full dual-exact FBBT postsolve is
+  not implemented. The main LP solver intentionally bypasses this presolver, so
+  its original canonical certificates do not depend on that incomplete feature.
+- Node-level cut pools, sophisticated cut selection/lifting, four-worker parallel
+  branch-and-cut, exact MILP proof logs, and unrestricted integer-unboundedness
+  proof generation. Unsupported fractional integer recession cases return an
+  error instead of a false unbounded claim.
+- Full two-sided Ruiz scaling, conic KKT polishing, and independent QP/SOCP
+  infeasible/unbounded certificates. ADMM may return `iteration_limit`; convexity
+  is now certified on the original assembled Hessian without regularization;
+  numerical ADMM/KKT residuals are still not exact optimality proofs.
+- Broad Netlib/MIPLIB regression and reproducible HiGHS/CBC/OSQP/Clarabel comparisons.
+
+The API, ownership discipline, trusted exact kernel, deterministic algorithms and
+oracle/OOM suite provide an integration foundation. None of these remaining
+items should be inferred from the aspirational goal of surpassing other solvers.

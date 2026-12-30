@@ -1,0 +1,15 @@
+//! Pure Zig 0.16 mathematical programming module, zero external dependencies.
+pub const version = "0.1.0";
+pub const sparse = @import("sparse.zig");
+pub const certificate = @import("certificate.zig");
+pub const simplex = @import("simplex.zig");
+pub const model = @import("model.zig");
+pub const presolve = @import("presolve.zig");
+pub const milp = @import("milp.zig");
+pub const curvature = @import("curvature.zig");
+pub const qp = @import("qp.zig");
+pub const mps = @import("mps.zig");
+pub const Model = model.Model;
+test {
+    _ = @import("tests.zig");
+}
