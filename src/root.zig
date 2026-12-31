@@ -1,18 +1,22 @@
 //! Pure Zig 0.16 mathematical programming module, zero external dependencies.
-pub const version = "0.1.7";
+pub const version = "0.1.8";
 pub const sparse = @import("sparse.zig");
 pub const certificate = @import("certificate.zig");
 /// Checked exact row identities; source-bound cut proofs live in exact_gmi,
 /// source dual/Farkas certificates live in rational_dual, checked exact FBBT
-/// + 0-1 probing lives in rational_presolve, checked exact 0-1 knapsack cover
-/// cuts + lifting live in exact_cover, checked exact reduced-cost variable
-/// fixing lives in exact_rc_fix, and checked exact 1-row MIR/c-MIR cuts live
-/// in exact_mir.
+/// + 0-1 probing lives in rational_presolve, checked exact 0-1 coefficient
+/// tightening lives in exact_coeff_tighten, zero-tolerance certified primal
+/// heuristics live in exact_heuristic, checked exact 0-1 knapsack cover cuts
+/// + lifting live in exact_cover, checked exact reduced-cost variable fixing
+/// lives in exact_rc_fix, and checked exact 1-row MIR/c-MIR cuts live in
+/// exact_mir.
 pub const rational_basis = @import("rational_basis.zig");
 pub const simplex = @import("simplex.zig");
 pub const model = @import("model.zig");
 pub const presolve = @import("presolve.zig");
 pub const rational_presolve = @import("rational_presolve.zig");
+pub const exact_coeff_tighten = @import("exact_coeff_tighten.zig");
+pub const exact_heuristic = @import("exact_heuristic.zig");
 pub const exact_cover = @import("exact_cover.zig");
 pub const exact_mir = @import("exact_mir.zig");
 pub const exact_rc_fix = @import("exact_rc_fix.zig");
@@ -29,6 +33,8 @@ test {
     _ = @import("exact_gmi_test.zig");
     _ = @import("rational_dual_test.zig");
     _ = @import("rational_presolve_test.zig");
+    _ = @import("exact_coeff_tighten_test.zig");
+    _ = @import("exact_heuristic_test.zig");
     _ = @import("exact_cover_test.zig");
     _ = @import("exact_rc_fix_test.zig");
     _ = @import("exact_mir_test.zig");

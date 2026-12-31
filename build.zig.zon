@@ -1,6 +1,6 @@
 .{
     .name = .extremum,
-    .version = "0.1.7",
+    .version = "0.1.8",
     .minimum_zig_version = "0.16.0",
     .fingerprint = 0x1cb3dc9670e9a12a,
     .dependencies = .{},

@@ -92,8 +92,7 @@ Then:
   - `deriveSubtree(g, m, incumbent_model, dual, x_incumbent, options, stats) !RcFixProof`
   - `deriveFromLp(g, m, lp, x_incumbent, options, stats, dual_stats) !RcFixProof`
   - `deriveSubtreeFromLp(g, m, incumbent_model, lp, x_incumbent, options, stats, dual_stats) !RcFixProof`
-  - `tightenInPlace(m, dual, x_incumbent, options, stats) !Status`
-  - `tightenSubtreeInPlace(m, incumbent_model, dual, x_incumbent, options, stats) !Status`
+  - `tightenInPlace(m, dual, x_incumbent, options, stats) !Status` (for subtree nodes, derive via `deriveSubtree` / `deriveSubtreeFromLp` and commit verified bounds)
 - `milp.Options`:
   - `exact_rc_fix: bool = false`
   - `exact_rc_fix_max_depth: usize = 4`

@@ -47,4 +47,10 @@ pub fn build(b: *std.Build) void {
     const run_v017 = b.addRunArtifact(v017_bench);
     if (b.args) |args| run_v017.addArgs(args);
     b.step("bench-v017", "Measure v0.1.7 exact rational 1-row MIR/c-MIR cuts and reduced-cost variable fixing").dependOn(&run_v017.step);
+    const primal_example = b.addExecutable(.{ .name = "extremum-exact-primal-example", .root_module = b.createModule(.{ .root_source_file = b.path("examples/exact_primal.zig"), .target = target, .optimize = optimize, .imports = &.{.{ .name = "extremum", .module = mod }} }) });
+    b.step("example-exact-primal", "Run an ordinary public extremum.exact_coeff_tighten and extremum.exact_heuristic consumer").dependOn(&b.addRunArtifact(primal_example).step);
+    const v018_bench = b.addExecutable(.{ .name = "extremum-v018-bench", .root_module = b.createModule(.{ .root_source_file = b.path("bench/v018.zig"), .target = target, .optimize = optimize, .imports = &.{.{ .name = "extremum", .module = mod }} }) });
+    const run_v018 = b.addRunArtifact(v018_bench);
+    if (b.args) |args| run_v018.addArgs(args);
+    b.step("bench-v018", "Measure v0.1.8 exact rational 0-1 coefficient tightening and zero-tolerance certified primal heuristics").dependOn(&run_v018.step);
 }

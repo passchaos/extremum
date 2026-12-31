@@ -6,7 +6,9 @@ const model = @import("model.zig");
 const simplex = @import("simplex.zig");
 const cert = @import("certificate.zig");
 const cut_math = @import("milp_cuts.zig");
+const exact_coeff_tighten = @import("exact_coeff_tighten.zig");
 const exact_cover = @import("exact_cover.zig");
+const exact_heuristic = @import("exact_heuristic.zig");
 const exact_mir = @import("exact_mir.zig");
 const exact_rc_fix = @import("exact_rc_fix.zig");
 const exact_gmi = @import("exact_gmi.zig");
@@ -28,6 +30,11 @@ pub const Options = struct {
     exact_presolve: bool = false,
     exact_probe: bool = false,
     exact_presolve_options: rational_presolve.Options = .{},
+    exact_coeff_tighten: bool = false,
+    exact_coeff_tighten_options: exact_coeff_tighten.Options = .{},
+    exact_primal_heuristic: bool = false,
+    exact_heuristic_max_depth: usize = 1,
+    exact_heuristic_options: exact_heuristic.Options = .{},
     exact_cover: bool = false,
     exact_cover_max_rounds: usize = 2,
     exact_cover_options: exact_cover.Options = .{},
@@ -57,6 +64,8 @@ pub const Solution = struct {
     nodes: usize,
     cuts: usize,
     exact_presolve_stats: rational_presolve.Stats = .{},
+    exact_coeff_tighten_stats: exact_coeff_tighten.Stats = .{},
+    exact_heuristic_stats: exact_heuristic.Stats = .{},
     exact_cover_stats: exact_cover.Stats = .{},
     exact_mir_stats: exact_mir.Stats = .{},
     exact_rc_fix_stats: exact_rc_fix.Stats = .{},
@@ -247,6 +256,15 @@ fn rcFixElapsed(o: exact_rc_fix.Options, start: i128) u64 {
     const d = subtraction[0];
     return if (d > 0) @intCast(@min(d, std.math.maxInt(u64))) else 0;
 }
+fn heuristicClockNow(o: exact_heuristic.Options) i128 {
+    return if (o.clock) |c| c.now(c.context) else 0;
+}
+fn heuristicElapsed(o: exact_heuristic.Options, start: i128) u64 {
+    const subtraction = @subWithOverflow(heuristicClockNow(o), start);
+    if (subtraction[1] != 0) return 0;
+    const d = subtraction[0];
+    return if (d > 0) @intCast(@min(d, std.math.maxInt(u64))) else 0;
+}
 /// Pure cut formulas are exposed for independent validation and future tableau separation.
 /// GMI for x_B=b-sum a_j x_j, x>=0, x_B integer. Returns normalized coefficients.
 pub fn gmiCoefficient(a: f64, b: f64, integer: bool) f64 {
@@ -430,7 +448,7 @@ fn children(parent: *Node, var_id: usize, o: Options, serial: usize, dual_stats:
     left.variables.items[var_id].upper = @min(left.variables.items[var_id].upper, @floor(value));
     right.variables.items[var_id].lower = @max(right.variables.items[var_id].lower, @ceil(value));
     const basis = if (parent.lp.proof.basis) |*b| b else null;
-    const wdr = o.exact_mir or o.exact_rc_fix;
+    const wdr = o.exact_mir or o.exact_rc_fix or o.exact_coeff_tighten or o.exact_primal_heuristic;
     var jobs = [_]Job{ .{ .m = &left, .basis = basis, .tolerance = parent.relax_tolerance, .warm_drift_retry = wdr }, .{ .m = &right, .basis = basis, .tolerance = parent.relax_tolerance, .warm_drift_retry = wdr } };
     if (o.threads > 1) {
         const thread = try std.Thread.spawn(.{}, Job.run, .{&jobs[0]});
@@ -465,6 +483,8 @@ pub fn solve(original: *const model.Model, o: Options) !Solution {
     @memset(x, 0);
     var cuts: usize = 0;
     var presolve_stats = rational_presolve.Stats{};
+    var coeff_tighten_stats = exact_coeff_tighten.Stats{};
+    var heuristic_stats = exact_heuristic.Stats{};
     var cover_stats = exact_cover.Stats{};
     var mir_stats = exact_mir.Stats{};
     var rc_fix_stats = exact_rc_fix.Stats{};
@@ -473,6 +493,10 @@ pub fn solve(original: *const model.Model, o: Options) !Solution {
     const gmi_start = if (o.exact_gmi) gmiClockNow(o.exact_gmi_options) else 0;
     const mir_start = if (o.exact_mir) mirClockNow(o.exact_mir_options) else 0;
     const rc_fix_start = if (o.exact_rc_fix) rcFixClockNow(o.exact_rc_fix_options) else 0;
+    const heuristic_start = if (o.exact_primal_heuristic) heuristicClockNow(o.exact_heuristic_options) else 0;
+    var rc_base_owned: ?model.Model = null;
+    defer if (rc_base_owned) |*rcb| rcb.deinit();
+    var rc_base: *const model.Model = original;
     var bound: f64 = model.inf;
     {
         var root = try original.clone(g);
@@ -498,6 +522,8 @@ pub fn solve(original: *const model.Model, o: Options) !Solution {
                     .nodes = 0,
                     .cuts = 0,
                     .exact_presolve_stats = presolve_stats,
+                    .exact_coeff_tighten_stats = coeff_tighten_stats,
+                    .exact_heuristic_stats = heuristic_stats,
                     .exact_cover_stats = cover_stats,
                     .exact_mir_stats = mir_stats,
                     .exact_rc_fix_stats = rc_fix_stats,
@@ -520,6 +546,13 @@ pub fn solve(original: *const model.Model, o: Options) !Solution {
                 v.upper = @min(1, v.upper);
             }
         };
+        if (o.exact_coeff_tighten) {
+            const ct_status = try exact_coeff_tighten.tightenInPlace(&root, o.exact_coeff_tighten_options, &coeff_tighten_stats);
+            if (ct_status == .tightened and o.exact_rc_fix) {
+                rc_base_owned = try root.clone(g);
+                rc_base = &rc_base_owned.?;
+            }
+        }
         cuts = if (o.cuts) try coverCuts(&root) else 0;
         const lp_options = relaxationOptions(original, if (o.cuts) .dictionary else .revised);
         var relax = try solveRelaxation(&root, lp_options, null);
@@ -655,9 +688,12 @@ pub fn solve(original: *const model.Model, o: Options) !Solution {
         .gmi_start = gmi_start,
         .mir_start = mir_start,
         .rc_fix_start = rc_fix_start,
+        .heuristic_start = heuristic_start,
     };
-    var result = try search(original, o, g, &queue, x, &incumbent, &bound, &nodes, &serial, &bstate, &cuts, &mir_stats, &rc_fix_stats, &exact_stats, &dual_stats);
+    var result = try search(original, rc_base, o, g, &queue, x, &incumbent, &bound, &nodes, &serial, &bstate, &cuts, &heuristic_stats, &mir_stats, &rc_fix_stats, &exact_stats, &dual_stats);
     result.exact_presolve_stats = presolve_stats;
+    result.exact_coeff_tighten_stats = coeff_tighten_stats;
+    result.exact_heuristic_stats = heuristic_stats;
     result.exact_cover_stats = cover_stats;
     result.exact_mir_stats = mir_stats;
     result.exact_rc_fix_stats = rc_fix_stats;
@@ -793,7 +829,7 @@ fn dive(node: *const Node, original: *const model.Model, o: Options, x: []f64, i
         const v = &m.variables.items[j];
         if (target < lp.x[j]) v.upper = target else v.lower = target;
         const warm = if (lp.proof.basis) |*b| b else null;
-        const next = try solveRelaxationEx(&m, .{ .tolerance = node.relax_tolerance }, warm, o.exact_mir or o.exact_rc_fix);
+        const next = try solveRelaxationEx(&m, .{ .tolerance = node.relax_tolerance }, warm, o.exact_mir or o.exact_rc_fix or o.exact_coeff_tighten or o.exact_primal_heuristic);
         lp.deinit();
         lp = next;
     }
@@ -808,6 +844,7 @@ const BranchState = struct {
     gmi_start: i128,
     mir_start: i128,
     rc_fix_start: i128,
+    heuristic_start: i128,
 
     fn avgDown(b: *const BranchState) f64 {
         var sum: f64 = 0;
@@ -902,7 +939,7 @@ fn chooseBranchCandidate(node: *const Node, o: Options, bstate: *const BranchSta
     return chosen;
 }
 
-fn search(original: *const model.Model, o: Options, g: Allocator, queue: *std.ArrayList(Node), x: []f64, incumbent: *f64, bound: *f64, nodes: *usize, serial: *usize, bstate: *BranchState, cuts: *usize, mir_stats: *exact_mir.Stats, rc_fix_stats: *exact_rc_fix.Stats, exact_stats: *exact_gmi.Stats, dual_stats: *rational_dual.Stats) !Solution {
+fn search(original: *const model.Model, rc_base: *const model.Model, o: Options, g: Allocator, queue: *std.ArrayList(Node), x: []f64, incumbent: *f64, bound: *f64, nodes: *usize, serial: *usize, bstate: *BranchState, cuts: *usize, heuristic_stats: *exact_heuristic.Stats, mir_stats: *exact_mir.Stats, rc_fix_stats: *exact_rc_fix.Stats, exact_stats: *exact_gmi.Stats, dual_stats: *rational_dual.Stats) !Solution {
     var status: Status = .optimal;
     while (queue.items.len > 0) {
         var best: usize = 0;
@@ -1040,6 +1077,40 @@ fn search(original: *const model.Model, o: Options, g: Allocator, queue: *std.Ar
                 v.* = @round(v.*);
             };
             _ = record(original, rounded, o.tolerance, x, incumbent);
+            // Opt-in zero-tolerance exact-rational certified primal heuristics (`exact_primal_heuristic`).
+            // At depth 0, runs before legacy pump/dive; if certified incumbent is found, skips redundant pump/dive.
+            if (o.exact_primal_heuristic and node.depth <= o.exact_heuristic_max_depth and chosen != null) {
+                var heur_budget_ok = true;
+                if (o.exact_heuristic_options.max_time_ns) |budget_ns| {
+                    if (o.exact_heuristic_options.clock != null and heuristicElapsed(o.exact_heuristic_options, bstate.heuristic_start) >= budget_ns) {
+                        heuristic_stats.stopped_budget += 1;
+                        heur_budget_ok = false;
+                    }
+                }
+                if (heur_budget_ok) {
+                    const inc_slice: ?[]const f64 = if (incumbent.* < model.inf) x else null;
+                    var h_opts = o.exact_heuristic_options;
+                    if (node.depth > 0 and inc_slice != null) {
+                        h_opts.repair_diving = false;
+                        h_opts.local_branching = false;
+                        h_opts.max_polish_flips = @min(h_opts.max_polish_flips, 3);
+                        h_opts.rins_max_nodes = @min(h_opts.rins_max_nodes, 10);
+                    }
+                    if (exact_heuristic.search(g, original, &node.m, &node.lp, inc_slice, h_opts, heuristic_stats)) |maybe_proof| {
+                        if (maybe_proof) |proof_const| {
+                            var proof = proof_const;
+                            defer proof.deinit();
+                            if (try proof.verify(original)) {
+                                if (record(original, proof.x, 0, x, incumbent)) {
+                                    heuristic_stats.admitted += 1;
+                                }
+                            }
+                        }
+                    } else |err| {
+                        if (err == error.OutOfMemory or err == error.SourceMutated) return err;
+                    }
+                }
+            }
             if (node.depth == 0 and incumbent.* == model.inf) {
                 try pump(&node, original, o, x, incumbent);
                 try dive(&node, original, o, x, incumbent);
@@ -1059,7 +1130,7 @@ fn search(original: *const model.Model, o: Options, g: Allocator, queue: *std.Ar
                     }
                 }
                 if (rc_budget_ok) {
-                    if (exact_rc_fix.deriveSubtreeFromLp(g, &node.m, original, &node.lp, x, o.exact_rc_fix_options, rc_fix_stats, dual_stats)) |*rc_const| {
+                    if (exact_rc_fix.deriveSubtreeFromLp(g, &node.m, rc_base, &node.lp, x, o.exact_rc_fix_options, rc_fix_stats, dual_stats)) |*rc_const| {
                         var rc_proof = rc_const.*;
                         defer rc_proof.deinit();
                         if (rc_proof.status == .cutoff) {
@@ -1113,7 +1184,7 @@ fn search(original: *const model.Model, o: Options, g: Allocator, queue: *std.Ar
                 var recorded = repaired.status == .optimal and record(original, repaired.x, o.tolerance, x, incumbent);
                 // Keep exact-disabled behavior byte-for-byte unchanged. This is
                 // an opt-in incumbent heuristic, not a weaker numerical gate.
-                if (!recorded and (o.exact_gmi or o.exact_presolve or o.exact_probe or o.exact_cover or o.exact_mir or o.exact_rc_fix) and repaired.status == .optimal)
+                if (!recorded and (o.exact_gmi or o.exact_presolve or o.exact_probe or o.exact_coeff_tighten or o.exact_primal_heuristic or o.exact_cover or o.exact_mir or o.exact_rc_fix) and repaired.status == .optimal)
                     recorded = try recordContinuousNeighbors(original, repaired.x, x, incumbent);
                 if (!recorded and o.exact_dual_bound and allIntegersFixed(&node.m, rounded)) {
                     if (repaired.status == .infeasible) {

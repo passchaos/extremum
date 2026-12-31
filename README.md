@@ -1,4 +1,4 @@
-# extremum 0.1.7
+# extremum 0.1.8
 
 **MILP safety erratum:** do not rely on v0.1.0 (`6fa047f`) MILP results.
 Independent adversarial review found an invalid cover cut from rounded sums,
@@ -357,6 +357,61 @@ branching can be slower when unpresolved big-M bounds or LP degeneracy shift
 See [`docs/exact_mir_rc_fix.md`](docs/exact_mir_rc_fix.md) and
 [`bench/V017_VERIFICATION.md`](bench/V017_VERIFICATION.md).
 
+## Checked exact-rational 0–1 coefficient tightening & zero-tolerance certified primal heuristics (v0.1.8)
+
+`extremum.exact_coeff_tighten` and `extremum.exact_heuristic` add two opt-in
+(`default = false`) checked `i128` / `i256` exact-rational MILP engines closing
+the two highest-leverage gaps surfaced by v0.1.7 benchmarks, while preserving
+**100% bit-for-bit default-off parity** vs published v0.1.7 (`7aae97cb`):
+
+- **Checked exact-rational 0–1 coefficient tightening (`extremum.exact_coeff_tighten`,
+  `milp.Options.exact_coeff_tighten: bool = false`)**: computes the exact finite
+  upper row activity `U_row` in checked `Rational` on `<=` / `>=` rows (failing
+  closed on unbounded activities). For any binary or `0–1` integer variable
+  `x_j in {0, 1}` with `a_j > 0` and `U_row - a_j < b`, tightens in-place to
+  `a_j' = U_row - b` and `b' = U_row - a_j` (and symmetrically for `a_j < 0`
+  when `U_row + a_j < b`, tightening `a_j' = a_j + (b - (U_row + a_j))` while
+  keeping `b`). Every tightened row is backed by a self-contained
+  `CoeffTightenProof` (`verify`, `matches`, `deinit`) proving algebraic validity
+  on **both** `x_j = 0` and `x_j = 1` for all feasible continuous/integer values,
+  lossless binary64 round-trip with zero dropped terms, pre-callback snapshot +
+  `Clock.now` immutability (`error.SourceMutated`), and OOM-atomic rollback.
+- **Zero-tolerance certified primal heuristics (`extremum.exact_heuristic`,
+  `milp.Options.exact_primal_heuristic: bool = false`,
+  `exact_heuristic_max_depth: usize = 1`)**: runs deterministic lock-guided
+  exact rounding, constraint-repair diving (solving a compact continuous-only
+  residual LP when integers are fixed on mixed-integer models), and bounded
+  deterministic RINS / local-branching neighborhood polish. Every admitted
+  candidate passes **dual zero-tolerance verification** (both exact
+  `certificate.Sum` AND exact `Rational` feasibility on every original row, bound,
+  and integrality condition) via a self-contained `PrimalProof` (`verify`,
+  `matches`, `deinit`) before updating the incumbent or unlocking root
+  `exact_rc_fix`. No candidate with even a `1-ULP` violation is ever admitted.
+
+```sh
+$ZIG build example-exact-primal -Doptimize=ReleaseSafe
+$ZIG build bench-v018 -Doptimize=ReleaseFast
+```
+
+On loose big-M facility location (`BigMFac14`), standalone `exact_coeff_tighten`
+tightens all `14/14` big-M rows in-place and cuts solve time by **7.29x**
+(`376.666 -> 51.684 ms`, `595 -> 67` nodes; `ct+heur+rc_fix`: `66.330 ms`, `55`
+nodes, `12` RC-fixed). On standard v0.1.7 `LotSize16`, `exact_coeff_tighten`
+alone tightens `29` flow-cover rows (`39` coefficients) in-place with zero extra
+LP rows (`817.951 -> 295.812 ms`, `351 -> 83` nodes, **2.77x**), `ct + heur`
+reaches `239.156 ms` (`69` nodes, **3.42x**), and `ct+heur+rc+rel` reaches
+**`150.243 ms` / `25` nodes** (**5.44x** vs default, **3.09x** faster than
+v0.1.7's best `463.542 ms`, **14.04x** fewer nodes). On `GAP3x10`,
+`heur + exact_rc_fix` improves on v0.1.7's `exact_rc_fix` (`249.372 -> 220.956 ms`,
+**1.91x** vs default); on `K8`, `exact_primal_heuristic` improves `374.522 ->
+337.161 ms` (**1.11x**). Honest disclosure: on `DagSched16`, adding
+`exact_coeff_tighten` on top of `pre+mir+rc+rel` slightly increases solve time
+(`281.451 -> 302.935 ms`, `77 -> 101` nodes) because tightening all `14` big-M
+rows shifts 1 MIR cut; on tiny `CapExp14` (`13.782 ms` base), `heur+rc+mir`
+reduces nodes `21 -> 10` and unlocks `6` RC fixes at a `36.447 ms` wall-time
+cost. See [`docs/exact_coeff_tighten_primal.md`](docs/exact_coeff_tighten_primal.md)
+and [`bench/V018_VERIFICATION.md`](bench/V018_VERIFICATION.md).
+
 ## Modules and implemented algorithms
 
 | Module | v0.1 implementation |
@@ -368,6 +423,8 @@ See [`docs/exact_mir_rc_fix.md`](docs/exact_mir_rc_fix.md) and
 | `exact_cover.zig` | Opt-in checked-i128/i256 exact-rational 0–1 knapsack cover cuts, exact sequential lifting, independent `CoverProof.verify` replay, and atomic batch admission |
 | `exact_rc_fix.zig` | Opt-in checked-i128/i256 exact-rational reduced-cost variable fixing (strict `>` tie preservation, subtree restriction & cutoff certificates, `RcFixProof.verify`) |
 | `exact_mir.zig` | Opt-in checked-i128/i256 exact-rational 1-row MIR / c-MIR cuts over bounded mixed continuous/integer/binary rows, primitive integer scaling, `MirProof.verify`, atomic batch admission |
+| `exact_coeff_tighten.zig` | Opt-in checked-i128/i256 exact-rational 0–1 big-M / row coefficient tightening on `<=` / `>=` rows, `CoeffTightenProof.verify`, `Clock.now` immutability, OOM-atomic rollback |
+| `exact_heuristic.zig` | Opt-in deterministic zero-tolerance exact-certified primal heuristics (lock rounding, repair diving with compact residual continuous LP, RINS & local-branching polish), dual `certificate.Sum` + exact `Rational` `PrimalProof.verify` |
 | `certificate.zig` | Standalone LP numerical verification and allocation-free checked i128 rational Farkas, optimality, and primal-ray proof verification |
 | `rational_basis.zig` | Standalone checked-i128 dense/CSR reduced structural-basis recovery, owned projections, exact identity replay and outward binary64 enclosure |
 | `exact_gmi.zig` | Opt-in source-bound root & bounded-subtree exact GMI compiler, multi-round cut loop, exact primitive stored rows, full proof replay, atomic batch admission |
