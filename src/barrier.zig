@@ -4092,6 +4092,26 @@ pub fn solve(m: *const model.Model, options: Options) !Solution {
     return solveWithStats(m.allocator, m, options, null);
 }
 
+/// Convenience LP barrier + certified primal-dual simplex crossover wrapper.
+/// Leaves `barrier.solve` / `barrier.solveWithStats` default behavior and error sets untouched.
+pub fn solveLpWithCrossover(
+    g: Allocator,
+    m: *const model.Model,
+    barrier_options: Options,
+    crossover_options: @import("crossover.zig").Options,
+    barrier_stats: ?*Stats,
+    crossover_stats: ?*@import("crossover.zig").Stats,
+) !@import("crossover.zig").Solution {
+    return @import("crossover.zig").solveLpWithCrossover(
+        g,
+        m,
+        barrier_options,
+        crossover_options,
+        barrier_stats,
+        crossover_stats,
+    );
+}
+
 pub fn solveWithStats(
     g: Allocator,
     m: *const model.Model,

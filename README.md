@@ -1,4 +1,4 @@
-# extremum 0.2.1
+# extremum 0.2.2
 
 **MILP safety erratum:** do not rely on v0.1.0 (`6fa047f`) MILP results.
 Independent adversarial review found an invalid cover cut from rounded sums,
@@ -547,6 +547,60 @@ canonical digests across Debug, ReleaseSafe, and ReleaseFast.
 See [`docs/sparse_ldl_hsd.md`](docs/sparse_ldl_hsd.md) and
 [`bench/V021_VERIFICATION.md`](bench/V021_VERIFICATION.md).
 
+## Certified LP crossover & supernodal sparse $LDL^T$ optimization (v0.2.2)
+
+Extends v0.2.1's sparse AMD/$LDL^T$ + HSD barrier solver with exact vertex recovery and
+supernodal-fused sparse factorization while keeping `src/certificate.zig` strictly
+untouched (`329` lines), `.dependencies = .{}`, zero C/FFI, and v0.2.1's `barrier.solve`
+defaults and error sets unchanged:
+
+- **Certified Interior-Point-to-Exact-Simplex LP Crossover (`extremum.crossover`,
+  `crossover.crossoverFromBarrier`, `crossover.crossoverFromPoint`,
+  `barrier.solveLpWithCrossover`)**:
+  classifies canonical columns into `basic`, `nonbasic_at_bound`, and `superbasic` via
+  primal-dual complementarity, builds a full-rank basis using a fully sparse
+  threshold-Markowitz LU (`SparseFactor`, zero $O(m^2)$ dense factor storage), executes
+  objective-preserving primal and dual push phases followed by sparse revised simplex
+  cleanup, and emits a genuine full-rank basic vertex (`BasisCertificate`) + exact
+  `model.LpSolution` independently verified by untouched `src/certificate.zig` with `0`
+  violations. Strictly rejects quadratic/conic models (`error.NotLinear`), mismatched
+  certificates (`error.ModelMismatch`), and transient `Clock.now` source mutations
+  (`error.SourceMutated`).
+- **Supernodal-Fused Sparse $LDL^T$ Numeric Optimization (`extremum.sparse_ldl`)**:
+  adds iterative `etree` postordering for AMD, precomputed CSR row-wise reach
+  (`l_row_ptr`, `l_row_col`), fundamental supernode detection (`sn_ptr`, `sn_end`),
+  4-column/2-column fused panel updates, 4× unrolled scalar inner loops, and zero-copy
+  buffer-swapping iterative refinement while preserving 100% of v0.2.1's subnormal-pivot
+  `!isFinite(1.0 / d_k)` fail-closed guard and zero per-call heap allocations.
+
+```sh
+$ZIG build example-lp-crossover -Doptimize=ReleaseSafe
+$ZIG build bench-v022 -Doptimize=ReleaseFast
+python3 bench/fraction_v022.py --zig "$ZIG"
+```
+
+On paired interleaved ReleaseFast CPU benchmarks (including full certificate verification):
+- **Sparse $LDL^T$ vs dense KKT**: `SparseBoxQP256` **3.47x**, `FrictionSOC64` **5.45x**,
+  `SparseLP512` **6.71x**, and `SparseLP1024` **11.22x** (`400.359 -> 35.679 ms`).
+- **Supernodal v0.2.2 vs v0.2.1 `sparse_ldl` numeric factor**: **1.53x** on `Grid40x40`
+  (`6.577 -> 4.311 ms`), **1.39x** on `Grid64x64` (`15.766 -> 11.352 ms`), and **1.43x**
+  on coupled `SQD(768+384)` (`5.319 -> 3.726 ms`), with **1.05x–1.12x** faster `solveRefined`.
+- **Certified Barrier+Crossover vs Standalone Revised Simplex** (honest scaling):
+  standalone simplex wins on tiny LPs (`SmallLP16`: `0.470 ms` vs `0.834 ms`, **0.56x**),
+  while Barrier+Crossover wins from `n >= 64` onward: `SparseLP64` **1.13x**,
+  `SparseLP128` **3.75x**, `SparseLP256` **11.39x**, and `SparseLP512` **38.66x**
+  (`1713.420 -> 44.315 ms`, zero cold fallback, exact `certificate.zig` verified vertex).
+
+Independent Python `Fraction` verification (`bench/fraction_v022.py`) across **220**
+diverse LP models (standard/ranged, multiple-optima faces, degenerate, free/fixed/shifted,
+infeasible, unbounded, primal+dual infeasible, and sparse `n=100..512`) passed with **0**
+violations, **148/148** exact rational full-rank vertex proofs (`100%` warm crossover,
+`0` cold fallbacks on optimal models), **44/44** zero-tolerance Farkas proofs, **28/28**
+zero-tolerance unbounded ray proofs, **400/400** forgery rejections, and bit-exact
+canonical digests across Debug, ReleaseSafe, and ReleaseFast.
+See [`docs/crossover_sparse_opt.md`](docs/crossover_sparse_opt.md) and
+[`bench/V022_VERIFICATION.md`](bench/V022_VERIFICATION.md).
+
 ## Modules and implemented algorithms
 
 | Module | Implementation |
@@ -563,8 +617,9 @@ See [`docs/sparse_ldl_hsd.md`](docs/sparse_ldl_hsd.md) and
 | `exact_implied_bounds.zig` | Opt-in checked-i128/i256 exact-rational binary-conditional implied/variable bounds, primitive integer disaggregated VUB/VLB cuts (`ImpliedBoundProof.verify`), and global/node propagation |
 | `exact_heuristic.zig` | Opt-in deterministic zero-tolerance exact-certified primal heuristics (lock rounding, repair diving with compact residual continuous LP, RINS & local-branching polish), dual `certificate.Sum` + exact `Rational` `PrimalProof.verify` |
 | `exact_lns.zig` | Opt-in deterministic RINS/DINS/local-branching/guided-diving neighborhoods; zero-tolerance original-model `PrimalProof` admission and callback authentication |
-| `sparse_ldl.zig` | Deterministic quotient-graph AMD fill-reducing ordering, single-shot symbolic `etree` + CSC pattern analysis, allocation-free regularized sparse $LDL^T$ factorization and iterative refinement |
-| `barrier.zig` | Mehrotra/Nesterov–Todd & Homogeneous Self-Dual (HSD) LP/QP/SOC/rotated-SOC solver with sparse AMD/$LDL^T$ KKT; original-coordinate `BarrierCertificate`, zero-tolerance `InfeasibilityCertificate` (Farkas) and `UnboundednessCertificate` (recession + witness) |
+| `sparse_ldl.zig` | Deterministic quotient-graph AMD + iterative `etree` postordering, precomputed CSR row-wise reach, fundamental supernode detection, and allocation-free supernodal-fused regularized sparse $LDL^T$ factorization and zero-copy iterative refinement |
+| `barrier.zig` | Mehrotra/Nesterov–Todd & Homogeneous Self-Dual (HSD) LP/QP/SOC/rotated-SOC solver with sparse AMD/$LDL^T$ KKT; original-coordinate `BarrierCertificate`, zero-tolerance `InfeasibilityCertificate` (Farkas) and `UnboundednessCertificate` (recession + witness); `solveLpWithCrossover` convenience wrapper |
+| `crossover.zig` | Certified primal-dual interior-point-to-simplex LP crossover (`crossoverFromBarrier`, `crossoverFromPoint`, `solveLpWithCrossover`): sparse threshold-Markowitz LU (zero $O(m^2)$ dense buffers), primal/dual superbasic push, sparse revised simplex cleanup, full-rank `BasisCertificate`, and exact untouched `certificate.zig` LP proof verification |
 | `certificate.zig` | Standalone LP numerical verification and allocation-free checked i128 rational Farkas, optimality, and primal-ray proof verification |
 | `rational_basis.zig` | Standalone checked-i128 dense/CSR reduced structural-basis recovery, owned projections, exact identity replay and outward binary64 enclosure |
 | `exact_gmi.zig` | Opt-in source-bound root & bounded-subtree exact GMI compiler, multi-round cut loop, exact primitive stored rows, full proof replay, atomic batch admission |

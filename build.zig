@@ -71,4 +71,10 @@ pub fn build(b: *std.Build) void {
     const run_v021 = b.addRunArtifact(v021_bench);
     if (b.args) |args| run_v021.addArgs(args);
     b.step("bench-v021", "Compare dense vs sparse AMD/LDL^T KKT and certified HSD in v0.2.1").dependOn(&run_v021.step);
+    const crossover_example = b.addExecutable(.{ .name = "extremum-lp-crossover-example", .root_module = b.createModule(.{ .root_source_file = b.path("examples/lp_crossover.zig"), .target = target, .optimize = optimize, .imports = &.{.{ .name = "extremum", .module = mod }} }) });
+    b.step("example-lp-crossover", "Run a public certified barrier-to-simplex LP crossover consumer").dependOn(&b.addRunArtifact(crossover_example).step);
+    const v022_bench = b.addExecutable(.{ .name = "extremum-v022-bench", .root_module = b.createModule(.{ .root_source_file = b.path("bench/v022.zig"), .target = target, .optimize = optimize, .imports = &.{.{ .name = "extremum", .module = mod }} }) });
+    const run_v022 = b.addRunArtifact(v022_bench);
+    if (b.args) |args| run_v022.addArgs(args);
+    b.step("bench-v022", "Measure v0.2.2 supernodal sparse LDL^T and barrier+crossover vs standalone simplex").dependOn(&run_v022.step);
 }

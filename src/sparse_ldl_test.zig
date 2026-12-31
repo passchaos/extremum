@@ -391,3 +391,80 @@ test "sparse_ldl guards subnormal pivot reciprocal overflow when dynamic_reg_eps
         }));
     }
 }
+
+test "sparse_ldl postordering and fundamental supernode fusion match natural factorization" {
+    // 10x10 2D grid + dense 6-vertex separator (creates large multi-column supernodes with width >= 4).
+    const side: usize = 10;
+    const n = side * side;
+    var entries: std.ArrayList(sparse.Entry) = .empty;
+    defer entries.deinit(g);
+    for (0..side) |r| {
+        for (0..side) |c| {
+            const u = r * side + c;
+            try entries.append(g, .{ .row = u, .col = u, .value = 8.0 + @as(f64, @floatFromInt(u % 5)) });
+            if (r + 1 < side) {
+                const v = (r + 1) * side + c;
+                try entries.append(g, .{ .row = u, .col = v, .value = -1.0 });
+                try entries.append(g, .{ .row = v, .col = u, .value = -1.0 });
+            }
+            if (c + 1 < side) {
+                const v = r * side + (c + 1);
+                try entries.append(g, .{ .row = u, .col = v, .value = -1.0 });
+                try entries.append(g, .{ .row = v, .col = u, .value = -1.0 });
+            }
+            if (r + 1 < side and c + 1 < side) {
+                const v = (r + 1) * side + (c + 1);
+                try entries.append(g, .{ .row = u, .col = v, .value = -0.25 });
+                try entries.append(g, .{ .row = v, .col = u, .value = -0.25 });
+            }
+        }
+    }
+    var a = try sparse.CscMatrix.init(g, n, n, entries.items);
+    defer a.deinit();
+
+    var f_amd = try sldl.SparseLdlt.factor(g, a, .amd, .{});
+    defer f_amd.deinit();
+    var f_nat = try sldl.SparseLdlt.factor(g, a, .natural, .{});
+    defer f_nat.deinit();
+
+    // Postordered AMD must merge nontrivial multi-column supernodes (width >= 4) and reduce fill.
+    var max_sn_width: usize = 0;
+    for (0..f_amd.symbolic.num_supernodes) |s| {
+        max_sn_width = @max(max_sn_width, f_amd.symbolic.sn_ptr[s + 1] - f_amd.symbolic.sn_ptr[s]);
+    }
+    try std.testing.expect(max_sn_width >= 4);
+    try std.testing.expect(f_amd.symbolic.num_supernodes < n);
+    try std.testing.expect(f_amd.symbolic.nnz_l < f_nat.symbolic.nnz_l);
+
+    // Verify CSR reach matches CSC L identically.
+    try std.testing.expectEqual(f_amd.symbolic.nnz_l, f_amd.symbolic.l_row_ptr[n]);
+    for (0..n) |k| {
+        const rs = f_amd.symbolic.l_row_ptr[k];
+        const re = f_amd.symbolic.l_row_ptr[k + 1];
+        for (rs..re) |rp| {
+            if (rp > rs) try std.testing.expect(f_amd.symbolic.l_row_col[rp] > f_amd.symbolic.l_row_col[rp - 1]);
+            try std.testing.expect(f_amd.symbolic.l_row_col[rp] < k);
+        }
+    }
+
+    const b = try g.alloc(f64, n);
+    defer g.free(b);
+    const x_amd = try g.alloc(f64, n);
+    defer g.free(x_amd);
+    const x_nat = try g.alloc(f64, n);
+    defer g.free(x_nat);
+    for (0..n) |i| b[i] = @cos(@as(f64, @floatFromInt(i * 3 + 1)));
+
+    try f_amd.solve(b, x_amd);
+    try std.testing.expect((try maxResidual(a, x_amd, b)) < 1e-12);
+    try f_amd.solveRefined(b, x_amd, 3);
+    try f_nat.solveRefined(b, x_nat, 3);
+    try std.testing.expect((try maxResidual(a, x_amd, b)) < 1e-13);
+    for (x_amd, x_nat) |xa, xn| try std.testing.expect(@abs(xa - xn) < 1e-12);
+
+    // Natural ordering must remain strictly identity permutation (no postordering mutation).
+    for (0..n) |i| {
+        try std.testing.expectEqual(i, f_nat.symbolic.perm[i]);
+        try std.testing.expectEqual(i, f_nat.symbolic.inv_perm[i]);
+    }
+}
