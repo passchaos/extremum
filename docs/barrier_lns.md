@@ -369,7 +369,7 @@ is snapshotted **before the first clock observation**. Returning a proof or a
 null result after callback mutation fails with `SourceMutated`.
 All new ownership transfers use explicit ownership guards or move an optional
 owner to null; exhaustive allocation-failure tests cover full cone certificates,
-sub-MIP neighborhoods, and the n=65 heap verification path.
+sub-MIP neighborhoods, and the n=65 heap search/construction path; `PrimalProof.verify` is allocation-free for all `n`.
 
 The following **complete inferred error sets** were extracted by Zig type
 reflection; verifiers can also return `false` for an invalid claim.

@@ -1,6 +1,7 @@
 //! Pure Zig 0.16 mathematical programming module, zero external dependencies.
-pub const version = "0.2.0";
+pub const version = "0.2.1";
 pub const sparse = @import("sparse.zig");
+pub const sparse_ldl = @import("sparse_ldl.zig");
 pub const certificate = @import("certificate.zig");
 /// Checked exact row identities; source-bound cut proofs live in exact_gmi,
 /// source dual/Farkas certificates live in rational_dual, checked exact FBBT
@@ -49,5 +50,6 @@ test {
     _ = @import("exact_cover_test.zig");
     _ = @import("exact_rc_fix_test.zig");
     _ = @import("exact_mir_test.zig");
+    _ = @import("sparse_ldl_test.zig");
     _ = @import("barrier_test.zig");
 }

@@ -557,3 +557,658 @@ test "barrier direct solve entrypoints latch transient Clock.now mutation restor
         try std.testing.expectEqual(@as(usize, 0), stats.certified);
     }
 }
+
+test "barrier sparse_ldl matches dense across LP, sparse QP64, SOC, and RSOC with single symbolic analysis" {
+    // 1. Sparse tridiagonal QP (n = 64) with coupled equality + inequality constraints.
+    {
+        const n: usize = 64;
+        var m = ex.Model.init(g);
+        defer m.deinit();
+        for (0..n) |i| {
+            const c_i: f64 = if (i % 2 == 0) -2.0 else 1.5;
+            _ = try m.addVar(0.0, 5.0, c_i);
+        }
+        var q_entries: std.ArrayList(ex.sparse.Entry) = .empty;
+        defer q_entries.deinit(g);
+        for (0..n) |i| {
+            if (i > 0) try q_entries.append(g, .{ .row = i, .col = i - 1, .value = -0.5 });
+            try q_entries.append(g, .{ .row = i, .col = i, .value = 2.5 });
+            if (i + 1 < n) try q_entries.append(g, .{ .row = i, .col = i + 1, .value = -0.5 });
+        }
+        try m.setQuadratic(q_entries.items);
+        for (0..n - 1) |i| {
+            if (i % 4 == 0) {
+                _ = try m.addConstraint(&.{
+                    .{ .variable = i, .coefficient = 1.0 },
+                    .{ .variable = i + 1, .coefficient = 1.0 },
+                }, 1.0, 1.0);
+            } else {
+                _ = try m.addConstraint(&.{
+                    .{ .variable = i, .coefficient = 1.0 },
+                    .{ .variable = i + 1, .coefficient = 2.0 },
+                }, -ex.model.inf, 6.0);
+            }
+        }
+
+        var d_stats = ex.barrier.Stats{};
+        var d_sol = try ex.barrier.solveWithStats(g, &m, .{
+            .tolerance = 1e-8,
+            .kkt_solver = .dense,
+            .hsd = .off,
+        }, &d_stats);
+        defer d_sol.deinit();
+        try std.testing.expectEqual(ex.barrier.Status.optimal, d_sol.status);
+        try std.testing.expect(try d_sol.verify(&m, &.{}, 1e-8));
+        try std.testing.expectEqual(@as(usize, 0), d_stats.sparse_symbolic_analyses);
+
+        var s_stats = ex.barrier.Stats{};
+        var s_sol = try ex.barrier.solveWithStats(g, &m, .{
+            .tolerance = 1e-8,
+            .kkt_solver = .sparse_ldl,
+            .hsd = .off,
+        }, &s_stats);
+        defer s_sol.deinit();
+        try std.testing.expectEqual(ex.barrier.Status.optimal, s_sol.status);
+        try std.testing.expect(try s_sol.verify(&m, &.{}, 1e-8));
+        try std.testing.expectEqual(@as(usize, 1), s_stats.sparse_symbolic_analyses);
+        try std.testing.expect(s_stats.kkt_factorizations >= 1);
+        try near(d_sol.objective, s_sol.objective, 1e-7);
+
+        var a_stats = ex.barrier.Stats{};
+        var a_sol = try ex.barrier.solveWithStats(g, &m, .{
+            .tolerance = 1e-8,
+            .kkt_solver = .auto,
+        }, &a_stats);
+        defer a_sol.deinit();
+        try std.testing.expectEqual(ex.barrier.Status.optimal, a_sol.status);
+        try std.testing.expect(try a_sol.verify(&m, &.{}, 1e-8));
+        try std.testing.expectEqual(@as(usize, 1), a_stats.sparse_symbolic_analyses);
+        try near(d_sol.objective, a_sol.objective, 1e-7);
+    }
+
+    // 2. Mixed 3D Coulomb Model.cones + extra SOC + extra RSOC: dense vs sparse_ldl.
+    {
+        var m = ex.Model.init(g);
+        defer m.deinit();
+        const fn_v = try m.addVar(0.0, 2.0, 1.0);
+        const t1_v = try m.addVar(-5.0, 5.0, -3.0);
+        const t2_v = try m.addVar(-5.0, 5.0, -4.0);
+        const u_v = try m.addVar(0.0, 4.0, 1.0);
+        const v_v = try m.addVar(0.0, 4.0, 1.0);
+        const w_v = try m.addVar(-5.0, 5.0, -2.0);
+        try m.addSecondOrderCone(fn_v, t1_v, t2_v, 0.5);
+        _ = try m.addConstraint(&.{ .{ .variable = u_v, .coefficient = 1.0 }, .{ .variable = v_v, .coefficient = 1.0 } }, -ex.model.inf, 3.0);
+
+        const extra = [_]ex.barrier.ConicConstraint{
+            .{ .kind = .rotated_second_order, .variables = &.{ u_v, v_v, w_v } },
+        };
+
+        var d_sol = try ex.barrier.solve(&m, .{
+            .tolerance = 1e-8,
+            .conic_constraints = &extra,
+            .kkt_solver = .dense,
+        });
+        defer d_sol.deinit();
+        try std.testing.expectEqual(ex.barrier.Status.optimal, d_sol.status);
+        try std.testing.expect(try d_sol.verify(&m, &extra, 1e-8));
+
+        var s_stats = ex.barrier.Stats{};
+        var s_sol = try ex.barrier.solveWithStats(g, &m, .{
+            .tolerance = 1e-8,
+            .conic_constraints = &extra,
+            .kkt_solver = .sparse_ldl,
+        }, &s_stats);
+        defer s_sol.deinit();
+        try std.testing.expectEqual(ex.barrier.Status.optimal, s_sol.status);
+        try std.testing.expect(try s_sol.verify(&m, &extra, 1e-8));
+        try std.testing.expectEqual(@as(usize, 1), s_stats.sparse_symbolic_analyses);
+        try near(d_sol.objective, s_sol.objective, 1e-7);
+    }
+}
+
+test "barrier HSD certifies primal infeasibility across LP, QP, Model.cones, SOC, and RSOC" {
+    const solvers = [_]ex.barrier.KktSolver{ .dense, .sparse_ldl };
+    const hsd_modes = [_]ex.barrier.HsdMode{ .auto, .always };
+
+    // 1. Infeasible LP (both minimize and maximize senses): x0 + x1 >= 5, x0 + x1 <= 2, x >= 0.
+    for ([_]ex.model.ObjectiveSense{ .minimize, .maximize }) |sense| {
+        var m = ex.Model.init(g);
+        defer m.deinit();
+        m.objective_sense = sense;
+        _ = try m.addVar(0.0, ex.model.inf, 1.0);
+        _ = try m.addVar(0.0, ex.model.inf, 2.0);
+        _ = try m.addConstraint(&.{ .{ .variable = 0, .coefficient = 1.0 }, .{ .variable = 1, .coefficient = 1.0 } }, 5.0, ex.model.inf);
+        _ = try m.addConstraint(&.{ .{ .variable = 0, .coefficient = 1.0 }, .{ .variable = 1, .coefficient = 1.0 } }, -ex.model.inf, 2.0);
+
+        for (solvers) |ks| {
+            for (hsd_modes) |hm| {
+                var stats = ex.barrier.Stats{};
+                var sol = try ex.barrier.solveWithStats(g, &m, .{
+                    .tolerance = 1e-8,
+                    .kkt_solver = ks,
+                    .hsd = hm,
+                }, &stats);
+                defer sol.deinit();
+                try std.testing.expectEqual(ex.barrier.Status.infeasible, sol.status);
+                try std.testing.expect(sol.infeasibility_certificate != null);
+                try std.testing.expect(sol.certificate == null);
+                try std.testing.expect(sol.unboundedness_certificate == null);
+                try std.testing.expect(try sol.verify(&m, &.{}, 1e-8));
+                try std.testing.expect(sol.infeasibility_certificate.?.certified_separator < 0.0);
+                try std.testing.expectEqual(@as(usize, 1), stats.certified_infeasible);
+                try std.testing.expect(stats.hsd_invocations >= 1);
+            }
+        }
+
+        // Verify .hsd = .off does NOT return certified infeasible.
+        var off_sol = try ex.barrier.solve(&m, .{ .tolerance = 1e-8, .hsd = .off, .max_iterations = 25 });
+        defer off_sol.deinit();
+        try std.testing.expect(off_sol.status != .optimal);
+        try std.testing.expect(off_sol.infeasibility_certificate == null);
+    }
+
+    // 2. Infeasible convex QP with equality + inequality conflict.
+    {
+        var m = ex.Model.init(g);
+        defer m.deinit();
+        _ = try m.addVar(-ex.model.inf, ex.model.inf, -1.0);
+        _ = try m.addVar(-ex.model.inf, ex.model.inf, 2.0);
+        try m.setQuadratic(&.{
+            .{ .row = 0, .col = 0, .value = 2.0 },
+            .{ .row = 0, .col = 1, .value = 0.5 },
+            .{ .row = 1, .col = 0, .value = 0.5 },
+            .{ .row = 1, .col = 1, .value = 2.0 },
+        });
+        _ = try m.addConstraint(&.{ .{ .variable = 0, .coefficient = 1.0 }, .{ .variable = 1, .coefficient = 1.0 } }, 3.0, 3.0);
+        _ = try m.addConstraint(&.{ .{ .variable = 0, .coefficient = 2.0 }, .{ .variable = 1, .coefficient = 2.0 } }, 1.0, 1.0);
+
+        var sol = try ex.barrier.solve(&m, .{ .kkt_solver = .sparse_ldl, .hsd = .auto });
+        defer sol.deinit();
+        try std.testing.expectEqual(ex.barrier.Status.infeasible, sol.status);
+        try std.testing.expect(try sol.verify(&m, &.{}, 1e-8));
+    }
+
+    // 3. Infeasible 3D Model.cones Coulomb SOCP: normal <= 1, mu = 0.5, t1 >= 2 => sqrt(t1^2+t2^2) >= 2 > 0.5.
+    {
+        var m = ex.Model.init(g);
+        defer m.deinit();
+        const fn_v = try m.addVar(0.0, 1.0, 1.0);
+        const t1_v = try m.addVar(2.0, 5.0, 0.0);
+        const t2_v = try m.addVar(-1.0, 1.0, 0.0);
+        try m.addSecondOrderCone(fn_v, t1_v, t2_v, 0.5);
+
+        for (solvers) |ks| {
+            var sol = try ex.barrier.solve(&m, .{ .kkt_solver = ks, .hsd = .auto });
+            defer sol.deinit();
+            try std.testing.expectEqual(ex.barrier.Status.infeasible, sol.status);
+            try std.testing.expect(try sol.verify(&m, &.{}, 1e-8));
+        }
+    }
+
+    // 4. Infeasible extra SOC and extra RSOC.
+    {
+        var m = ex.Model.init(g);
+        defer m.deinit();
+        const t = try m.addVar(0.0, 0.5, 1.0);
+        const x1 = try m.addVar(1.0, 2.0, 0.0);
+        const x2 = try m.addVar(1.0, 2.0, 0.0);
+        const cones = [_]ex.barrier.ConicConstraint{
+            .{ .kind = .second_order, .variables = &.{ t, x1, x2 } },
+        };
+        var sol = try ex.barrier.solve(&m, .{ .conic_constraints = &cones, .kkt_solver = .sparse_ldl, .hsd = .auto });
+        defer sol.deinit();
+        try std.testing.expectEqual(ex.barrier.Status.infeasible, sol.status);
+        try std.testing.expect(try sol.verify(&m, &cones, 1e-8));
+    }
+    {
+        var m = ex.Model.init(g);
+        defer m.deinit();
+        const u = try m.addVar(0.0, 1.0, 0.0);
+        const v = try m.addVar(0.0, 1.0, 0.0);
+        const w = try m.addVar(3.0, 4.0, 0.0);
+        const cones = [_]ex.barrier.ConicConstraint{
+            .{ .kind = .rotated_second_order, .variables = &.{ u, v, w } },
+        };
+        var sol = try ex.barrier.solve(&m, .{ .conic_constraints = &cones, .kkt_solver = .sparse_ldl, .hsd = .auto });
+        defer sol.deinit();
+        try std.testing.expectEqual(ex.barrier.Status.infeasible, sol.status);
+        try std.testing.expect(try sol.verify(&m, &cones, 1e-8));
+    }
+}
+
+test "barrier HSD certifies primal unboundedness across LP, PSD QP, SOC, and RSOC, and never misclassifies primal+dual infeasible" {
+    const solvers = [_]ex.barrier.KktSolver{ .dense, .sparse_ldl };
+
+    // 1. Unbounded LP (minimize and maximize): min -x0 - 2 x1 s.t. x0 - x1 <= 1, x0 >= 0, x1 >= 0.
+    for ([_]ex.model.ObjectiveSense{ .minimize, .maximize }) |sense| {
+        var m = ex.Model.init(g);
+        defer m.deinit();
+        m.objective_sense = sense;
+        _ = try m.addVar(0.0, ex.model.inf, -1.0);
+        _ = try m.addVar(0.0, ex.model.inf, -2.0);
+        _ = try m.addConstraint(&.{ .{ .variable = 0, .coefficient = 1.0 }, .{ .variable = 1, .coefficient = -1.0 } }, -ex.model.inf, 1.0);
+
+        for (solvers) |ks| {
+            var stats = ex.barrier.Stats{};
+            var sol = try ex.barrier.solveWithStats(g, &m, .{
+                .tolerance = 1e-8,
+                .kkt_solver = ks,
+                .hsd = .auto,
+            }, &stats);
+            defer sol.deinit();
+            try std.testing.expectEqual(ex.barrier.Status.unbounded, sol.status);
+            try std.testing.expect(sol.unboundedness_certificate != null);
+            try std.testing.expect(sol.unboundedness_certificate.?.witness_x != null);
+            try std.testing.expect(try sol.verify(&m, &.{}, 1e-8));
+            try std.testing.expect(sol.unboundedness_certificate.?.certified_slope < 0.0);
+            try std.testing.expectEqual(@as(usize, 1), stats.certified_unbounded);
+            if (sense == .minimize) {
+                try std.testing.expect(sol.unboundedness_certificate.?.source_slope < 0.0);
+            } else {
+                try std.testing.expect(sol.unboundedness_certificate.?.source_slope > 0.0);
+            }
+        }
+    }
+
+    // 2. Degenerate PSD QP unbounded along nullspace ray d = (1, 1): Q = [[1,-1],[-1,1]], c = [-1,-1], x >= 0.
+    {
+        var m = ex.Model.init(g);
+        defer m.deinit();
+        _ = try m.addVar(0.0, ex.model.inf, -1.0);
+        _ = try m.addVar(0.0, ex.model.inf, -1.0);
+        try m.setQuadratic(&.{
+            .{ .row = 0, .col = 0, .value = 1.0 },
+            .{ .row = 0, .col = 1, .value = -1.0 },
+            .{ .row = 1, .col = 0, .value = -1.0 },
+            .{ .row = 1, .col = 1, .value = 1.0 },
+        });
+        _ = try m.addConstraint(&.{ .{ .variable = 0, .coefficient = 1.0 }, .{ .variable = 1, .coefficient = -1.0 } }, -2.0, 2.0);
+
+        for (solvers) |ks| {
+            var sol = try ex.barrier.solve(&m, .{ .kkt_solver = ks, .hsd = .always });
+            defer sol.deinit();
+            try std.testing.expectEqual(ex.barrier.Status.unbounded, sol.status);
+            try std.testing.expect(try sol.verify(&m, &.{}, 1e-8));
+        }
+    }
+
+    // 3. Unbounded 3D Model.cones Coulomb SOCP: min -normal s.t. normal >= 1, sqrt(t1^2+t2^2) <= 0.5*normal.
+    {
+        var m = ex.Model.init(g);
+        defer m.deinit();
+        const fn_v = try m.addVar(1.0, ex.model.inf, -1.0);
+        const t1_v = try m.addVar(-ex.model.inf, ex.model.inf, 0.0);
+        const t2_v = try m.addVar(-ex.model.inf, ex.model.inf, 0.0);
+        try m.addSecondOrderCone(fn_v, t1_v, t2_v, 0.5);
+
+        var sol = try ex.barrier.solve(&m, .{ .kkt_solver = .sparse_ldl, .hsd = .auto });
+        defer sol.deinit();
+        try std.testing.expectEqual(ex.barrier.Status.unbounded, sol.status);
+        try std.testing.expect(try sol.verify(&m, &.{}, 1e-8));
+    }
+
+    // 4. Unbounded extra RSOC: min -u - v s.t. 2 u v >= w^2, u >= 1, v >= 1, w = 1.
+    {
+        var m = ex.Model.init(g);
+        defer m.deinit();
+        const u = try m.addVar(1.0, ex.model.inf, -1.0);
+        const v = try m.addVar(1.0, ex.model.inf, -1.0);
+        const w = try m.addVar(1.0, 1.0, 0.0);
+        const cones = [_]ex.barrier.ConicConstraint{
+            .{ .kind = .rotated_second_order, .variables = &.{ u, v, w } },
+        };
+        var sol = try ex.barrier.solve(&m, .{ .conic_constraints = &cones, .kkt_solver = .sparse_ldl, .hsd = .auto });
+        defer sol.deinit();
+        try std.testing.expectEqual(ex.barrier.Status.unbounded, sol.status);
+        try std.testing.expect(try sol.verify(&m, &cones, 1e-8));
+    }
+
+    // 5. CRITICAL: Primal infeasible AND dual infeasible (has recession ray d = (1, 0) with c^T d = -1 < 0,
+    //    yet x1 = 1 AND x1 = 2 has NO feasible witness!). MUST certify `.infeasible`, NEVER `.unbounded`!
+    {
+        var m = ex.Model.init(g);
+        defer m.deinit();
+        _ = try m.addVar(0.0, ex.model.inf, -1.0);
+        _ = try m.addVar(-ex.model.inf, ex.model.inf, 0.0);
+        _ = try m.addConstraint(&.{.{ .variable = 1, .coefficient = 1.0 }}, 1.0, 1.0);
+        _ = try m.addConstraint(&.{.{ .variable = 1, .coefficient = 1.0 }}, 2.0, 2.0);
+
+        for ([_]ex.barrier.HsdMode{ .auto, .always }) |hm| {
+            var sol = try ex.barrier.solve(&m, .{ .kkt_solver = .sparse_ldl, .hsd = hm });
+            defer sol.deinit();
+            try std.testing.expectEqual(ex.barrier.Status.infeasible, sol.status);
+            try std.testing.expect(sol.infeasibility_certificate != null);
+            try std.testing.expect(sol.unboundedness_certificate == null);
+            try std.testing.expect(try sol.verify(&m, &.{}, 1e-8));
+        }
+    }
+}
+
+test "barrier HSD handles feasible degenerate and unbounded-domain optimal models with zero false claims" {
+    // Unbounded domain x in (-inf, +inf) with convex QP min 0.5*(x0-1)^2 + 0.5*(x1+2)^2 and redundant row.
+    var m = ex.Model.init(g);
+    defer m.deinit();
+    _ = try m.addVar(-ex.model.inf, ex.model.inf, -1.0);
+    _ = try m.addVar(-ex.model.inf, ex.model.inf, 2.0);
+    try m.setQuadratic(&.{
+        .{ .row = 0, .col = 0, .value = 1.0 },
+        .{ .row = 1, .col = 1, .value = 1.0 },
+    });
+    _ = try m.addConstraint(&.{ .{ .variable = 0, .coefficient = 1.0 }, .{ .variable = 1, .coefficient = 1.0 } }, -1.0, -1.0);
+    _ = try m.addConstraint(&.{ .{ .variable = 0, .coefficient = 2.0 }, .{ .variable = 1, .coefficient = 2.0 } }, -2.0, -2.0);
+
+    for ([_]ex.barrier.HsdMode{ .auto, .always }) |hm| {
+        var sol = try ex.barrier.solve(&m, .{ .tolerance = 1e-8, .kkt_solver = .sparse_ldl, .hsd = hm });
+        defer sol.deinit();
+        try std.testing.expectEqual(ex.barrier.Status.optimal, sol.status);
+        try std.testing.expect(try sol.verify(&m, &.{}, 1e-8));
+        try near(sol.x[0], 1.0, 1e-6);
+        try near(sol.x[1], -2.0, 1e-6);
+    }
+}
+
+test "InfeasibilityCertificate and UnboundednessCertificate reject 1-ULP forgeries and wrong models" {
+    // 1. InfeasibilityCertificate 1-ULP tampering on SOCP.
+    {
+        var m = ex.Model.init(g);
+        defer m.deinit();
+        const fn_v = try m.addVar(0.0, 1.0, 1.0);
+        const t1_v = try m.addVar(2.0, 5.0, 0.0);
+        const t2_v = try m.addVar(-1.0, 1.0, 0.0);
+        try m.addSecondOrderCone(fn_v, t1_v, t2_v, 0.5);
+
+        var sol = try ex.barrier.solve(&m, .{ .kkt_solver = .sparse_ldl, .hsd = .always });
+        defer sol.deinit();
+        try std.testing.expectEqual(ex.barrier.Status.infeasible, sol.status);
+        try std.testing.expect(try sol.verify(&m, &.{}, 1e-8));
+
+        var ic = &sol.infeasibility_certificate.?;
+        // Forge certified_separator downward by 1 ULP (claiming a tighter separator than proven).
+        const orig_sep = ic.certified_separator;
+        ic.certified_separator = std.math.nextAfter(f64, orig_sep, -ex.model.inf);
+        try std.testing.expect(!(try ic.verify(&m, &.{})));
+        ic.certified_separator = 0.0;
+        try std.testing.expect(!(try ic.verify(&m, &.{})));
+        ic.certified_separator = orig_sep;
+        try std.testing.expect(try ic.verify(&m, &.{}));
+
+        // Forge dual cone head below tail norm by 1 ULP (construct exact boundary cone dual then drop s[0] by 1 ULP).
+        const orig_s0 = ic.cone_duals[0].s[0];
+        const orig_s1 = ic.cone_duals[0].s[1];
+        const orig_s2 = ic.cone_duals[0].s[2];
+        ic.cone_duals[0].s[0] = std.math.nextAfter(f64, @abs(orig_s1), 0.0);
+        ic.cone_duals[0].s[2] = 0.0;
+        try std.testing.expect(!(try ic.verify(&m, &.{})));
+        ic.cone_duals[0].s[0] = orig_s0;
+        ic.cone_duals[0].s[1] = orig_s1;
+        ic.cone_duals[0].s[2] = orig_s2;
+        try std.testing.expect(try ic.verify(&m, &.{}));
+
+        // Forge negative dual multiplier.
+        const orig_zl = ic.z_lower[1];
+        ic.z_lower[1] = -std.math.floatTrueMin(f64);
+        try std.testing.expect(!(try ic.verify(&m, &.{})));
+        ic.z_lower[1] = orig_zl;
+
+        // Forge Solution.dual_residual mismatch.
+        const orig_dr = sol.dual_residual;
+        sol.dual_residual = std.math.nextAfter(f64, orig_dr, -ex.model.inf);
+        try std.testing.expect(!(try sol.verify(&m, &.{}, 1e-8)));
+        sol.dual_residual = orig_dr;
+
+        // Reject certificate when checked against a modified feasible model.
+        var m_feas = try m.clone(g);
+        defer m_feas.deinit();
+        m_feas.variables.items[0].upper = 10.0;
+        try std.testing.expect(!(try ic.verify(&m_feas, &.{})));
+    }
+
+    // 2. UnboundednessCertificate 1-ULP tampering on PSD QP.
+    {
+        var m = ex.Model.init(g);
+        defer m.deinit();
+        _ = try m.addVar(0.0, ex.model.inf, -1.0);
+        _ = try m.addVar(0.0, ex.model.inf, -1.0);
+        try m.setQuadratic(&.{
+            .{ .row = 0, .col = 0, .value = 1.0 },
+            .{ .row = 0, .col = 1, .value = -1.0 },
+            .{ .row = 1, .col = 0, .value = -1.0 },
+            .{ .row = 1, .col = 1, .value = 1.0 },
+        });
+
+        var sol = try ex.barrier.solve(&m, .{ .kkt_solver = .sparse_ldl, .hsd = .always });
+        defer sol.deinit();
+        try std.testing.expectEqual(ex.barrier.Status.unbounded, sol.status);
+        try std.testing.expect(try sol.verify(&m, &.{}, 1e-8));
+
+        var uc = &sol.unboundedness_certificate.?;
+        // 1-ULP perturbation of d[0] breaks exact Q d = 0 -> MUST REJECT!
+        const orig_d0 = uc.d[0];
+        uc.d[0] = std.math.nextAfter(f64, orig_d0, ex.model.inf);
+        try std.testing.expect(!(try uc.verify(&m, &.{}, 1e-8)));
+        uc.d[0] = orig_d0;
+        try std.testing.expect(try uc.verify(&m, &.{}, 1e-8));
+
+        // 1-ULP tampering on certified_slope downward -> MUST REJECT!
+        const orig_slope = uc.certified_slope;
+        uc.certified_slope = std.math.nextAfter(f64, orig_slope, -ex.model.inf);
+        try std.testing.expect(!(try uc.verify(&m, &.{}, 1e-8)));
+        uc.certified_slope = orig_slope;
+        try std.testing.expect(try uc.verify(&m, &.{}, 1e-8));
+
+        // 1-ULP tampering on witness_x violating x0 >= 0 beyond tolerance -> MUST REJECT!
+        const wx = uc.witness_x.?;
+        const orig_w0 = wx[0];
+        wx[0] = -1e-7;
+        try std.testing.expect(!(try uc.verify(&m, &.{}, 1e-8)));
+        wx[0] = orig_w0;
+        try std.testing.expect(try uc.verify(&m, &.{}, 1e-8));
+
+        // Tampering witness_x = null rejected by Solution.verify for .unbounded!
+        uc.witness_x = null;
+        try std.testing.expect(!(try sol.verify(&m, &.{}, 1e-8)));
+        uc.witness_x = wx;
+        try std.testing.expect(try sol.verify(&m, &.{}, 1e-8));
+    }
+}
+
+test "barrier ClockGuard rejects transient tick-1/tick-2 mutations across sparse_ldl and HSD paths" {
+    const TransientMutator = struct {
+        model: *ex.Model,
+        ticks: usize = 0,
+        orig_cost: f64 = 0,
+
+        fn now(ctx: *anyopaque) i128 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.ticks += 1;
+            if (self.ticks == 1) {
+                self.orig_cost = self.model.variables.items[0].cost;
+                self.model.variables.items[0].cost = self.orig_cost - 1.0;
+            } else if (self.ticks == 2) {
+                self.model.variables.items[0].cost = self.orig_cost;
+            }
+            return @as(i128, @intCast(self.ticks)) * 100;
+        }
+    };
+
+    // 1. Optimal sparse_ldl + hsd=.always
+    {
+        var m = ex.Model.init(g);
+        defer m.deinit();
+        _ = try m.addVar(0.0, 2.0, -3.0);
+        _ = try m.addVar(0.0, 2.0, -2.0);
+        _ = try m.addConstraint(&.{ .{ .variable = 0, .coefficient = 1.0 }, .{ .variable = 1, .coefficient = 1.0 } }, -ex.model.inf, 3.0);
+
+        var clk = TransientMutator{ .model = &m };
+        var stats = ex.barrier.Stats{};
+        try std.testing.expectError(error.SourceMutated, ex.barrier.solveWithStats(g, &m, .{
+            .kkt_solver = .sparse_ldl,
+            .hsd = .always,
+            .clock = .{ .context = &clk, .now = TransientMutator.now },
+        }, &stats));
+        try std.testing.expect(clk.ticks >= 2);
+        try std.testing.expectEqual(@as(usize, 0), stats.certified);
+        try std.testing.expectEqual(@as(usize, 1), stats.rejected_source);
+    }
+
+    // 2. Infeasible sparse_ldl + hsd=.always
+    {
+        var m = ex.Model.init(g);
+        defer m.deinit();
+        _ = try m.addVar(0.0, 1.0, 1.0);
+        _ = try m.addConstraint(&.{.{ .variable = 0, .coefficient = 1.0 }}, 5.0, 5.0);
+
+        var clk = TransientMutator{ .model = &m };
+        var stats = ex.barrier.Stats{};
+        try std.testing.expectError(error.SourceMutated, ex.barrier.solveWithStats(g, &m, .{
+            .kkt_solver = .sparse_ldl,
+            .hsd = .always,
+            .clock = .{ .context = &clk, .now = TransientMutator.now },
+        }, &stats));
+        try std.testing.expect(clk.ticks >= 2);
+        try std.testing.expectEqual(@as(usize, 0), stats.certified_infeasible);
+        try std.testing.expectEqual(@as(usize, 1), stats.rejected_source);
+    }
+
+    // 3. Unbounded sparse_ldl + hsd=.always (including Phase-I feasibility)
+    {
+        var m = ex.Model.init(g);
+        defer m.deinit();
+        _ = try m.addVar(0.0, ex.model.inf, -1.0);
+        _ = try m.addVar(0.0, ex.model.inf, -2.0);
+        _ = try m.addConstraint(&.{ .{ .variable = 0, .coefficient = 1.0 }, .{ .variable = 1, .coefficient = -1.0 } }, -ex.model.inf, 1.0);
+
+        var clk = TransientMutator{ .model = &m };
+        var stats = ex.barrier.Stats{};
+        try std.testing.expectError(error.SourceMutated, ex.barrier.solveWithStats(g, &m, .{
+            .kkt_solver = .sparse_ldl,
+            .hsd = .always,
+            .clock = .{ .context = &clk, .now = TransientMutator.now },
+        }, &stats));
+        try std.testing.expect(clk.ticks >= 2);
+        try std.testing.expectEqual(@as(usize, 0), stats.certified_unbounded);
+        try std.testing.expectEqual(@as(usize, 1), stats.rejected_source);
+    }
+}
+
+fn oomSparseBarrierSocRsoc(a: std.mem.Allocator) !void {
+    var m = ex.Model.init(a);
+    defer m.deinit();
+    const fn_v = try m.addVar(0.0, 2.0, 1.0);
+    const t1_v = try m.addVar(-5.0, 5.0, -3.0);
+    const t2_v = try m.addVar(-5.0, 5.0, -4.0);
+    const u_v = try m.addVar(0.0, 4.0, 1.0);
+    const v_v = try m.addVar(0.0, 4.0, 1.0);
+    const w_v = try m.addVar(-5.0, 5.0, -2.0);
+    try m.addSecondOrderCone(fn_v, t1_v, t2_v, 0.5);
+    _ = try m.addConstraint(&.{ .{ .variable = u_v, .coefficient = 1.0 }, .{ .variable = v_v, .coefficient = 1.0 } }, -ex.model.inf, 3.0);
+    const extra = [_]ex.barrier.ConicConstraint{
+        .{ .kind = .rotated_second_order, .variables = &.{ u_v, v_v, w_v } },
+    };
+
+    var sol = try ex.barrier.solve(&m, .{
+        .tolerance = 1e-7,
+        .conic_constraints = &extra,
+        .kkt_solver = .sparse_ldl,
+        .hsd = .off,
+    });
+    defer sol.deinit();
+    if (sol.status != .optimal or !(try sol.verify(&m, &extra, 1e-7))) return error.TestUnexpectedResult;
+}
+
+fn oomHsdInfeasibleSoc(a: std.mem.Allocator) !void {
+    var m = ex.Model.init(a);
+    defer m.deinit();
+    const fn_v = try m.addVar(0.0, 1.0, 1.0);
+    const t1_v = try m.addVar(2.0, 5.0, 0.0);
+    const t2_v = try m.addVar(-1.0, 1.0, 0.0);
+    try m.addSecondOrderCone(fn_v, t1_v, t2_v, 0.5);
+
+    var sol = try ex.barrier.solve(&m, .{
+        .tolerance = 1e-8,
+        .kkt_solver = .sparse_ldl,
+        .hsd = .always,
+    });
+    defer sol.deinit();
+    if (sol.status != .infeasible or !(try sol.verify(&m, &.{}, 1e-8))) return error.TestUnexpectedResult;
+}
+
+fn oomHsdUnboundedQp(a: std.mem.Allocator) !void {
+    var m = ex.Model.init(a);
+    defer m.deinit();
+    _ = try m.addVar(0.0, ex.model.inf, -1.0);
+    _ = try m.addVar(0.0, ex.model.inf, -1.0);
+    try m.setQuadratic(&.{
+        .{ .row = 0, .col = 0, .value = 1.0 },
+        .{ .row = 0, .col = 1, .value = -1.0 },
+        .{ .row = 1, .col = 0, .value = -1.0 },
+        .{ .row = 1, .col = 1, .value = 1.0 },
+    });
+
+    var sol = try ex.barrier.solve(&m, .{
+        .tolerance = 1e-8,
+        .kkt_solver = .sparse_ldl,
+        .hsd = .always,
+    });
+    defer sol.deinit();
+    if (sol.status != .unbounded or !(try sol.verify(&m, &.{}, 1e-8))) return error.TestUnexpectedResult;
+}
+
+test "barrier exhaustive OOM safety for sparse_ldl SOC+RSOC and HSD infeasibility/unboundedness" {
+    try std.testing.checkAllAllocationFailures(g, oomSparseBarrierSocRsoc, .{});
+    try std.testing.checkAllAllocationFailures(g, oomHsdInfeasibleSoc, .{});
+    try std.testing.checkAllAllocationFailures(g, oomHsdUnboundedQp, .{});
+}
+
+test "barrier HSD bounded tiny-curvature QP never certifies unbounded and does not leak" {
+    var m = ex.Model.init(g);
+    defer m.deinit();
+    _ = try m.addVar(0.0, ex.model.inf, -1.0);
+    try m.setQuadratic(&.{
+        .{ .row = 0, .col = 0, .value = 1e-12 },
+    });
+
+    for ([_]ex.barrier.Options{ .{}, .{ .hsd = .always } }) |opts| {
+        var sol = try ex.barrier.solve(&m, opts);
+        defer sol.deinit();
+        try std.testing.expect(sol.status != .unbounded);
+        try std.testing.expect(sol.status != .infeasible);
+        try std.testing.expect(sol.unboundedness_certificate == null);
+        if (sol.status == .optimal) {
+            try std.testing.expect(try sol.verify(&m, &.{}, opts.tolerance));
+        }
+    }
+}
+
+test "barrier HSD coupled degenerate unbounded QP with n=70 certifies unbounded without leaking" {
+    const n: usize = 70;
+    var m = ex.Model.init(g);
+    defer m.deinit();
+    for (0..n) |_| {
+        _ = try m.addVar(0.0, ex.model.inf, -1.0);
+    }
+    for (0..n - 1) |i| {
+        _ = try m.addConstraint(
+            &.{
+                .{ .variable = i, .coefficient = 1.0 },
+                .{ .variable = i + 1, .coefficient = -1.0 },
+            },
+            0.0,
+            0.0,
+        );
+    }
+    try m.setQuadratic(&.{
+        .{ .row = 0, .col = 0, .value = 2.0 },
+        .{ .row = 0, .col = 1, .value = -2.0 },
+        .{ .row = 1, .col = 0, .value = -2.0 },
+        .{ .row = 1, .col = 1, .value = 2.0 },
+    });
+
+    for ([_]ex.barrier.Options{ .{}, .{ .hsd = .always } }) |opts| {
+        var sol = try ex.barrier.solve(&m, opts);
+        defer sol.deinit();
+        try std.testing.expectEqual(ex.barrier.Status.unbounded, sol.status);
+        try std.testing.expect(sol.unboundedness_certificate != null);
+        try std.testing.expect(try sol.verify(&m, &.{}, opts.tolerance));
+    }
+}

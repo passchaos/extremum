@@ -1,4 +1,4 @@
-# extremum 0.2.0
+# extremum 0.2.1
 
 **MILP safety erratum:** do not rely on v0.1.0 (`6fa047f`) MILP results.
 Independent adversarial review found an invalid cover cut from rounded sums,
@@ -509,6 +509,44 @@ a certified incumbent. No industrial-solver superiority is claimed.
 See [the exact API/proof contract](docs/barrier_lns.md) and
 [qualification and paired timings](bench/V020_VERIFICATION.md).
 
+## Sparse AMD/$LDL^T$ KKT & certified HSD infeasibility/unboundedness (v0.2.1)
+
+Directly closes the two architectural limitations disclosed in v0.2.0 while preserving
+`src/certificate.zig` strictly untouched (`329` lines) and identical public `barrier`
+error sets:
+
+- **Sparse fill-reducing ordering + sparse regularized $LDL^T$ (`extremum.sparse_ldl`,
+  `barrier.Options.kkt_solver: enum { auto, dense, sparse_ldl } = .auto`)**:
+  deterministic quotient-graph AMD ordering, single-shot symbolic elimination tree
+  (`etree`) and CSC pattern analysis reused across all Mehrotra/NT/HSD iterations, and
+  allocation-free up-looking sparse regularized $LDL^T$ factorization + iterative
+  refinement with zero dense $O((n+m)^2)$ KKT workspaces.
+- **Certified Homogeneous Self-Dual (HSD) embedding (`barrier.Options.hsd: enum { auto, always, off } = .auto`)**:
+  automatically certifies **primal infeasibility** (`InfeasibilityCertificate`, zero-tolerance
+  Farkas separator `sup_{x in [l,u]} (r_ray^T x + beta_ray) <= certified_separator < 0`
+  with exact dual-cone membership) and **primal unboundedness** (`UnboundednessCertificate`,
+  zero-tolerance `Q d = 0`, exact box/row/conic recession `A_c d in K_c`, strict
+  `c^T d <= certified_slope < 0`, plus a Phase-I primal-feasible `witness_x` so
+  primal+dual infeasible models are always certified `.infeasible`, never `.unbounded`).
+
+```sh
+$ZIG build example-sparse-barrier-hsd -Doptimize=ReleaseSafe
+$ZIG build bench-v021 -Doptimize=ReleaseFast
+python3 bench/fraction_v021.py --zig "$ZIG"
+```
+
+On paired interleaved ReleaseFast CPU benchmarks (including full certificate verification),
+`sparse_ldl` speeds up `SparseQP64` by **1.30x** (`1.859 -> 1.432 ms`, 1 iter),
+`SparseQP256` by **1.59x** (`9.145 -> 5.738 ms`, 1 iter), `SparseBoxQP256` by **3.50x**
+(`28.761 -> 8.211 ms`, 6 iters), `SparseLP512` by **6.90x** (`119.413 -> 17.297 ms`,
+9 iters), `FrictionSOC12` by **2.69x** (`2.635 -> 0.979 ms`, 6 iters), and
+`FrictionSOC64` by **5.63x** (`30.055 -> 5.337 ms`, 6 iters). Independent Python
+`Fraction` verification across 256 LP/QP/SOC/rotated-SOC models (`512` records/mode)
+passed with **0** violations, **768/768 (100%)** 1-ULP forgery rejections, and bit-exact
+canonical digests across Debug, ReleaseSafe, and ReleaseFast.
+See [`docs/sparse_ldl_hsd.md`](docs/sparse_ldl_hsd.md) and
+[`bench/V021_VERIFICATION.md`](bench/V021_VERIFICATION.md).
+
 ## Modules and implemented algorithms
 
 | Module | Implementation |
@@ -525,7 +563,8 @@ See [the exact API/proof contract](docs/barrier_lns.md) and
 | `exact_implied_bounds.zig` | Opt-in checked-i128/i256 exact-rational binary-conditional implied/variable bounds, primitive integer disaggregated VUB/VLB cuts (`ImpliedBoundProof.verify`), and global/node propagation |
 | `exact_heuristic.zig` | Opt-in deterministic zero-tolerance exact-certified primal heuristics (lock rounding, repair diving with compact residual continuous LP, RINS & local-branching polish), dual `certificate.Sum` + exact `Rational` `PrimalProof.verify` |
 | `exact_lns.zig` | Opt-in deterministic RINS/DINS/local-branching/guided-diving neighborhoods; zero-tolerance original-model `PrimalProof` admission and callback authentication |
-| `barrier.zig` | Mehrotra/Nesterov–Todd LP/QP/SOC/rotated-SOC solver; original-coordinate `BarrierCertificate`, exact dual-cone membership, outward residual-compensated dual bounds |
+| `sparse_ldl.zig` | Deterministic quotient-graph AMD fill-reducing ordering, single-shot symbolic `etree` + CSC pattern analysis, allocation-free regularized sparse $LDL^T$ factorization and iterative refinement |
+| `barrier.zig` | Mehrotra/Nesterov–Todd & Homogeneous Self-Dual (HSD) LP/QP/SOC/rotated-SOC solver with sparse AMD/$LDL^T$ KKT; original-coordinate `BarrierCertificate`, zero-tolerance `InfeasibilityCertificate` (Farkas) and `UnboundednessCertificate` (recession + witness) |
 | `certificate.zig` | Standalone LP numerical verification and allocation-free checked i128 rational Farkas, optimality, and primal-ray proof verification |
 | `rational_basis.zig` | Standalone checked-i128 dense/CSR reduced structural-basis recovery, owned projections, exact identity replay and outward binary64 enclosure |
 | `exact_gmi.zig` | Opt-in source-bound root & bounded-subtree exact GMI compiler, multi-round cut loop, exact primitive stored rows, full proof replay, atomic batch admission |

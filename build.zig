@@ -65,4 +65,10 @@ pub fn build(b: *std.Build) void {
     const run_v020 = b.addRunArtifact(v020_bench);
     if (b.args) |args| run_v020.addArgs(args);
     b.step("bench-v020", "Compare certified barrier, legacy solvers, and exact MILP LNS").dependOn(&run_v020.step);
+    const sparse_hsd_example = b.addExecutable(.{ .name = "extremum-sparse-barrier-hsd-example", .root_module = b.createModule(.{ .root_source_file = b.path("examples/sparse_barrier_hsd.zig"), .target = target, .optimize = optimize, .imports = &.{.{ .name = "extremum", .module = mod }} }) });
+    b.step("example-sparse-barrier-hsd", "Run a public sparse LDL^T barrier and certified HSD consumer").dependOn(&b.addRunArtifact(sparse_hsd_example).step);
+    const v021_bench = b.addExecutable(.{ .name = "extremum-v021-bench", .root_module = b.createModule(.{ .root_source_file = b.path("bench/v021.zig"), .target = target, .optimize = optimize, .imports = &.{.{ .name = "extremum", .module = mod }} }) });
+    const run_v021 = b.addRunArtifact(v021_bench);
+    if (b.args) |args| run_v021.addArgs(args);
+    b.step("bench-v021", "Compare dense vs sparse AMD/LDL^T KKT and certified HSD in v0.2.1").dependOn(&run_v021.step);
 }
