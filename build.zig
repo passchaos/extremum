@@ -41,4 +41,10 @@ pub fn build(b: *std.Build) void {
     const run_v016 = b.addRunArtifact(v016_bench);
     if (b.args) |args| run_v016.addArgs(args);
     b.step("bench-v016", "Measure v0.1.6 exact rational cover cuts, sequential lifting, and 0-1 binary probing").dependOn(&run_v016.step);
+    const mir_example = b.addExecutable(.{ .name = "extremum-exact-mir-example", .root_module = b.createModule(.{ .root_source_file = b.path("examples/exact_mir.zig"), .target = target, .optimize = optimize, .imports = &.{.{ .name = "extremum", .module = mod }} }) });
+    b.step("example-exact-mir", "Run an ordinary public extremum.exact_mir and extremum.exact_rc_fix consumer").dependOn(&b.addRunArtifact(mir_example).step);
+    const v017_bench = b.addExecutable(.{ .name = "extremum-v017-bench", .root_module = b.createModule(.{ .root_source_file = b.path("bench/v017.zig"), .target = target, .optimize = optimize, .imports = &.{.{ .name = "extremum", .module = mod }} }) });
+    const run_v017 = b.addRunArtifact(v017_bench);
+    if (b.args) |args| run_v017.addArgs(args);
+    b.step("bench-v017", "Measure v0.1.7 exact rational 1-row MIR/c-MIR cuts and reduced-cost variable fixing").dependOn(&run_v017.step);
 }

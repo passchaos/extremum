@@ -1,4 +1,4 @@
-# extremum 0.1.6
+# extremum 0.1.7
 
 **MILP safety erratum:** do not rely on v0.1.0 (`6fa047f`) MILP results.
 Independent adversarial review found an invalid cover cut from rounded sums,
@@ -304,6 +304,59 @@ See [`docs/exact_cover.md`](docs/exact_cover.md),
 [`docs/rational_presolve.md`](docs/rational_presolve.md), and
 [`bench/V016_VERIFICATION.md`](bench/V016_VERIFICATION.md).
 
+## Checked exact-rational reduced-cost fixing & 1-row MIR / c-MIR cuts (v0.1.7)
+
+`extremum.exact_rc_fix` and `extremum.exact_mir` add two complementary checked
+`i128` / `i256` exact-rational MILP engines, both strictly opt-in (`default = false`)
+so default mode stays **100% bit-for-bit identical** to published v0.1.6
+(`f4fddaee`):
+
+- **Checked exact-rational reduced-cost variable fixing (`extremum.exact_rc_fix`,
+  `milp.Options.exact_rc_fix: bool = false`, `exact_rc_fix_max_depth: usize = 4`)**:
+  combines a verified `rational_dual.DualBound` (`z_D`, exact reduced costs
+  `r_j = rc[j]` in normalized minimization form) with a zero-tolerance verified
+  integer-feasible incumbent `x_incumbent` (exact objective `z_U`). Whenever
+  `r_j > 0`, `u_j` tightens inward to `min(u_j, floor(l_j + (z_U - z_D) / r_j))`;
+  whenever `r_j < 0`, `l_j` tightens inward to `max(l_j, ceil(u_j - (z_U - z_D) / (-r_j)))`
+  (including half-infinite integer bounds `[l_j, +inf)` and `(-inf, u_j]`).
+  Uses **strict** `>` excess (`z_D + |r_j| * step > z_U` in `i256`), so equal-optimum
+  ties (`== z_U`) are **never** excluded. Self-contained `RcFixProof.verify`
+  re-checks `DualBound.verify`, zero-tolerance incumbent feasibility, subtree
+  restriction, and every tightened bound independently.
+- **Checked exact-rational 1-row MIR / c-MIR cuts (`extremum.exact_mir`,
+  `milp.Options.exact_mir: bool = false`, `exact_mir_max_rounds: usize = 2`,
+  `exact_mir_node_max_depth: usize = 0`)**: shifts bounded continuous, general
+  integer, and binary variables on any finite `<=` or `>=` row to non-negative
+  deviations (`x_j - eff_lo_j >= 0` or `eff_hi_j - x_j >= 0`, cleanly skipping rows
+  with unbounded active variables), scales by positive rational c-MIR divisors
+  `delta > 0` chosen from distinct `|a_k|` of integer variables, applies exact
+  Marchand-Wolsey MIR in `Rational` (`floor(alpha_j) + max(0, (f_j - f_0)/(1 - f_0))`
+  on integers, `0` on `alpha_j >= 0` continuous, `alpha_j / (1 - f_0)` on `alpha_j < 0`
+  continuous, RHS `floor(beta)`), clears denominators via exact LCM/GCD to
+  primitive `i128` / lossless `f64` form without ever dropping tiny coefficients,
+  and verifies every step in `MirProof.verify`.
+
+```sh
+$ZIG build example-exact-mir -Doptimize=ReleaseSafe
+$ZIG build bench-v017 -Doptimize=ReleaseFast
+```
+
+On `LotSize16` (where default `mixedCuts` generates `0` cuts due to continuous
+inventory variables), root `exact_mir` cuts nodes from `351 -> 105` (`820.730 ->
+501.084 ms`, **1.64x**) and `mir(d2)+rc_fix+rel` reaches **1.76x** (`820.730 ->
+465.385 ms`, `351 -> 40` nodes, **8.78x** fewer nodes). On `GAP3x10`, standalone
+`exact_rc_fix` fixes `29` binary variables and speeds up solve time by **1.69x**
+(`422.573 -> 250.001 ms`, `285 -> 172` nodes); on `RcPack22`, `exact_rc_fix` fixes
+`40` variables (`49.710 -> 45.651 ms`) and `rc_fix+cover+mir` cuts `111 -> 25`
+nodes (`37.289 ms`, **1.33x**); on `DagSched16`, `pre+mir+rc_fix+rel` speeds up
+solve time by **3.11x** (`883.071 -> 283.500 ms`, `377 -> 77` nodes). Honest
+disclosure: standalone `exact_mir` without `exact_presolve` or pseudocost/reliability
+branching can be slower when unpresolved big-M bounds or LP degeneracy shift
+`.most_fractional` tie-breaking (`DagSched16 exact_mir`: `883.071 -> 1838.272 ms`;
+`GAP3x10 exact_mir`: `422.573 -> 687.444 ms`; `K8 exact_mir`: `379.782 -> 510.224 ms`).
+See [`docs/exact_mir_rc_fix.md`](docs/exact_mir_rc_fix.md) and
+[`bench/V017_VERIFICATION.md`](bench/V017_VERIFICATION.md).
+
 ## Modules and implemented algorithms
 
 | Module | v0.1 implementation |
@@ -313,6 +366,8 @@ See [`docs/exact_cover.md`](docs/exact_cover.md),
 | `presolve.zig` | Conservative FBBT/singleton propagation, integer bound rounding, fixed-variable substitution, constant redundant-row removal, isolated-column diagnostics, primal and row-provenance reconstruction |
 | `rational_presolve.zig` | Opt-in checked-i128 exact-rational FBBT bound tightening & 0–1 binary probing (inward exact integer ceil/floor, outward binary64 continuous bounds, conflict fixing & branch-union tightening, exact Farkas attachment) |
 | `exact_cover.zig` | Opt-in checked-i128/i256 exact-rational 0–1 knapsack cover cuts, exact sequential lifting, independent `CoverProof.verify` replay, and atomic batch admission |
+| `exact_rc_fix.zig` | Opt-in checked-i128/i256 exact-rational reduced-cost variable fixing (strict `>` tie preservation, subtree restriction & cutoff certificates, `RcFixProof.verify`) |
+| `exact_mir.zig` | Opt-in checked-i128/i256 exact-rational 1-row MIR / c-MIR cuts over bounded mixed continuous/integer/binary rows, primitive integer scaling, `MirProof.verify`, atomic batch admission |
 | `certificate.zig` | Standalone LP numerical verification and allocation-free checked i128 rational Farkas, optimality, and primal-ray proof verification |
 | `rational_basis.zig` | Standalone checked-i128 dense/CSR reduced structural-basis recovery, owned projections, exact identity replay and outward binary64 enclosure |
 | `exact_gmi.zig` | Opt-in source-bound root & bounded-subtree exact GMI compiler, multi-round cut loop, exact primitive stored rows, full proof replay, atomic batch admission |

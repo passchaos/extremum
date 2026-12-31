@@ -7,6 +7,8 @@ const simplex = @import("simplex.zig");
 const cert = @import("certificate.zig");
 const cut_math = @import("milp_cuts.zig");
 const exact_cover = @import("exact_cover.zig");
+const exact_mir = @import("exact_mir.zig");
+const exact_rc_fix = @import("exact_rc_fix.zig");
 const exact_gmi = @import("exact_gmi.zig");
 const rational_dual = @import("rational_dual.zig");
 const rational_presolve = @import("rational_presolve.zig");
@@ -29,6 +31,14 @@ pub const Options = struct {
     exact_cover: bool = false,
     exact_cover_max_rounds: usize = 2,
     exact_cover_options: exact_cover.Options = .{},
+    exact_mir: bool = false,
+    exact_mir_max_rounds: usize = 2,
+    exact_mir_node_max_depth: usize = 0,
+    exact_mir_node_max_rounds: usize = 1,
+    exact_mir_options: exact_mir.Options = .{},
+    exact_rc_fix: bool = false,
+    exact_rc_fix_max_depth: usize = 4,
+    exact_rc_fix_options: exact_rc_fix.Options = .{},
     exact_gmi: bool = false,
     exact_gmi_max_rounds: usize = 1,
     exact_gmi_node_max_depth: usize = 0,
@@ -48,6 +58,8 @@ pub const Solution = struct {
     cuts: usize,
     exact_presolve_stats: rational_presolve.Stats = .{},
     exact_cover_stats: exact_cover.Stats = .{},
+    exact_mir_stats: exact_mir.Stats = .{},
+    exact_rc_fix_stats: exact_rc_fix.Stats = .{},
     exact_gmi_stats: exact_gmi.Stats = .{},
     exact_dual_stats: rational_dual.Stats = .{},
     pub fn deinit(s: *Solution) void {
@@ -100,11 +112,15 @@ fn relaxationOptions(m: *const model.Model, algorithm: simplex.Algorithm) simple
     };
     return .{ .algorithm = algorithm, .tolerance = @max(tolerance, std.math.nextAfter(f64, 0, 1)) };
 }
-/// Sparse factorization may reject a small but nonzero pivot. The independently
-/// verified dictionary path is an explicit cold fallback, not a status waiver.
+/// Sparse factorization may reject a small but nonzero pivot, or an inherited
+/// warm tableau may accumulate drift across deep B&B updates. Re-solving cold via
+/// the independently certificate-verified dictionary path never waives verification.
 fn solveRelaxation(m: *const model.Model, options: simplex.Options, basis: ?*const simplex.Basis) !model.LpSolution {
+    return solveRelaxationEx(m, options, basis, false);
+}
+fn solveRelaxationEx(m: *const model.Model, options: simplex.Options, basis: ?*const simplex.Basis, warm_drift_retry: bool) !model.LpSolution {
     return m.solveLpWarm(options, basis) catch |err| {
-        if (err != error.Singular) return err;
+        if (err != error.Singular and !(warm_drift_retry and basis != null and err == error.UncertifiedSolution)) return err;
         var fallback = options;
         fallback.algorithm = .dictionary;
         return m.solveLp(fallback);
@@ -209,6 +225,24 @@ fn coverClockNow(o: exact_cover.Options) i128 {
 }
 fn coverElapsed(o: exact_cover.Options, start: i128) u64 {
     const subtraction = @subWithOverflow(coverClockNow(o), start);
+    if (subtraction[1] != 0) return 0;
+    const d = subtraction[0];
+    return if (d > 0) @intCast(@min(d, std.math.maxInt(u64))) else 0;
+}
+fn mirClockNow(o: exact_mir.Options) i128 {
+    return if (o.clock) |c| c.now(c.context) else 0;
+}
+fn mirElapsed(o: exact_mir.Options, start: i128) u64 {
+    const subtraction = @subWithOverflow(mirClockNow(o), start);
+    if (subtraction[1] != 0) return 0;
+    const d = subtraction[0];
+    return if (d > 0) @intCast(@min(d, std.math.maxInt(u64))) else 0;
+}
+fn rcFixClockNow(o: exact_rc_fix.Options) i128 {
+    return if (o.clock) |c| c.now(c.context) else 0;
+}
+fn rcFixElapsed(o: exact_rc_fix.Options, start: i128) u64 {
+    const subtraction = @subWithOverflow(rcFixClockNow(o), start);
     if (subtraction[1] != 0) return 0;
     const d = subtraction[0];
     return if (d > 0) @intCast(@min(d, std.math.maxInt(u64))) else 0;
@@ -361,6 +395,7 @@ const Node = struct {
     lp: model.LpSolution,
     lower_bound: f64,
     relax_tolerance: f64,
+    rc_cutoff_cap: f64 = model.inf,
     depth: usize,
     serial: usize,
     fn deinit(n: *Node) void {
@@ -368,14 +403,18 @@ const Node = struct {
         n.m.deinit();
     }
 };
+inline fn effectiveNodeBound(n: *const Node) f64 {
+    return if (n.rc_cutoff_cap == model.inf) n.lower_bound else @min(n.lower_bound, n.rc_cutoff_cap);
+}
 const Job = struct {
     m: *const model.Model,
     basis: ?*const simplex.Basis,
     tolerance: f64,
+    warm_drift_retry: bool = false,
     result: ?model.LpSolution = null,
     err: ?anyerror = null,
     fn run(j: *Job) void {
-        j.result = solveRelaxation(j.m, .{ .tolerance = j.tolerance }, j.basis) catch |err| {
+        j.result = solveRelaxationEx(j.m, .{ .tolerance = j.tolerance }, j.basis, j.warm_drift_retry) catch |err| {
             j.err = err;
             return;
         };
@@ -391,7 +430,8 @@ fn children(parent: *Node, var_id: usize, o: Options, serial: usize, dual_stats:
     left.variables.items[var_id].upper = @min(left.variables.items[var_id].upper, @floor(value));
     right.variables.items[var_id].lower = @max(right.variables.items[var_id].lower, @ceil(value));
     const basis = if (parent.lp.proof.basis) |*b| b else null;
-    var jobs = [_]Job{ .{ .m = &left, .basis = basis, .tolerance = parent.relax_tolerance }, .{ .m = &right, .basis = basis, .tolerance = parent.relax_tolerance } };
+    const wdr = o.exact_mir or o.exact_rc_fix;
+    var jobs = [_]Job{ .{ .m = &left, .basis = basis, .tolerance = parent.relax_tolerance, .warm_drift_retry = wdr }, .{ .m = &right, .basis = basis, .tolerance = parent.relax_tolerance, .warm_drift_retry = wdr } };
     if (o.threads > 1) {
         const thread = try std.Thread.spawn(.{}, Job.run, .{&jobs[0]});
         Job.run(&jobs[1]);
@@ -407,8 +447,8 @@ fn children(parent: *Node, var_id: usize, o: Options, serial: usize, dual_stats:
     const left_bound = try relaxationBoundForNode(&left, &jobs[0].result.?, o, dual_stats);
     const right_bound = try relaxationBoundForNode(&right, &jobs[1].result.?, o, dual_stats);
     return .{
-        .{ .m = left, .lp = jobs[0].result.?, .lower_bound = left_bound, .relax_tolerance = parent.relax_tolerance, .depth = parent.depth + 1, .serial = serial },
-        .{ .m = right, .lp = jobs[1].result.?, .lower_bound = right_bound, .relax_tolerance = parent.relax_tolerance, .depth = parent.depth + 1, .serial = serial + 1 },
+        .{ .m = left, .lp = jobs[0].result.?, .lower_bound = left_bound, .relax_tolerance = parent.relax_tolerance, .rc_cutoff_cap = parent.rc_cutoff_cap, .depth = parent.depth + 1, .serial = serial },
+        .{ .m = right, .lp = jobs[1].result.?, .lower_bound = right_bound, .relax_tolerance = parent.relax_tolerance, .rc_cutoff_cap = parent.rc_cutoff_cap, .depth = parent.depth + 1, .serial = serial + 1 },
     };
 }
 pub fn solve(original: *const model.Model, o: Options) !Solution {
@@ -426,9 +466,13 @@ pub fn solve(original: *const model.Model, o: Options) !Solution {
     var cuts: usize = 0;
     var presolve_stats = rational_presolve.Stats{};
     var cover_stats = exact_cover.Stats{};
+    var mir_stats = exact_mir.Stats{};
+    var rc_fix_stats = exact_rc_fix.Stats{};
     var exact_stats = exact_gmi.Stats{};
     var dual_stats = rational_dual.Stats{};
     const gmi_start = if (o.exact_gmi) gmiClockNow(o.exact_gmi_options) else 0;
+    const mir_start = if (o.exact_mir) mirClockNow(o.exact_mir_options) else 0;
+    const rc_fix_start = if (o.exact_rc_fix) rcFixClockNow(o.exact_rc_fix_options) else 0;
     var bound: f64 = model.inf;
     {
         var root = try original.clone(g);
@@ -455,6 +499,8 @@ pub fn solve(original: *const model.Model, o: Options) !Solution {
                     .cuts = 0,
                     .exact_presolve_stats = presolve_stats,
                     .exact_cover_stats = cover_stats,
+                    .exact_mir_stats = mir_stats,
+                    .exact_rc_fix_stats = rc_fix_stats,
                     .exact_gmi_stats = exact_stats,
                     .exact_dual_stats = dual_stats,
                 };
@@ -508,6 +554,34 @@ pub fn solve(original: *const model.Model, o: Options) !Solution {
                 }
                 cover_stats.rounds += 1;
                 const added = try exact_cover.separate(&root, &relax, limit, o.exact_cover_options, &cover_stats);
+                if (added == 0) break;
+                cuts += added;
+                const fresh = try solveRelaxation(&root, lp_options, null);
+                relax.deinit();
+                relax = fresh;
+            }
+        }
+        if (o.exact_mir and o.exact_mir_max_rounds > 0) {
+            for (0..o.exact_mir_max_rounds) |round| {
+                if (relax.status != .optimal or isIntegral(&root, &relax)) break;
+                if (round > 0 and round >= o.max_nodes) {
+                    mir_stats.stopped_budget += 1;
+                    break;
+                }
+                if (o.exact_mir_options.max_time_ns) |budget_ns| {
+                    if (o.exact_mir_options.clock != null and mirElapsed(o.exact_mir_options, mir_start) >= budget_ns) {
+                        mir_stats.stopped_budget += 1;
+                        break;
+                    }
+                }
+                const remaining = o.exact_mir_options.max_total_cuts -| mir_stats.admitted;
+                const limit = @min(o.exact_mir_options.max_cuts_per_round, remaining);
+                if (limit == 0) {
+                    mir_stats.stopped_budget += 1;
+                    break;
+                }
+                mir_stats.rounds += 1;
+                const added = try exact_mir.separate(&root, &relax, limit, o.exact_mir_options, &mir_stats);
                 if (added == 0) break;
                 cuts += added;
                 const fresh = try solveRelaxation(&root, lp_options, null);
@@ -579,10 +653,14 @@ pub fn solve(original: *const model.Model, o: Options) !Solution {
         .down_obs = down_obs,
         .up_obs = up_obs,
         .gmi_start = gmi_start,
+        .mir_start = mir_start,
+        .rc_fix_start = rc_fix_start,
     };
-    var result = try search(original, o, g, &queue, x, &incumbent, &bound, &nodes, &serial, &bstate, &cuts, &exact_stats, &dual_stats);
+    var result = try search(original, o, g, &queue, x, &incumbent, &bound, &nodes, &serial, &bstate, &cuts, &mir_stats, &rc_fix_stats, &exact_stats, &dual_stats);
     result.exact_presolve_stats = presolve_stats;
     result.exact_cover_stats = cover_stats;
+    result.exact_mir_stats = mir_stats;
+    result.exact_rc_fix_stats = rc_fix_stats;
     result.exact_gmi_stats = exact_stats;
     result.exact_dual_stats = dual_stats;
     return result;
@@ -715,7 +793,7 @@ fn dive(node: *const Node, original: *const model.Model, o: Options, x: []f64, i
         const v = &m.variables.items[j];
         if (target < lp.x[j]) v.upper = target else v.lower = target;
         const warm = if (lp.proof.basis) |*b| b else null;
-        const next = try solveRelaxation(&m, .{ .tolerance = node.relax_tolerance }, warm);
+        const next = try solveRelaxationEx(&m, .{ .tolerance = node.relax_tolerance }, warm, o.exact_mir or o.exact_rc_fix);
         lp.deinit();
         lp = next;
     }
@@ -728,6 +806,8 @@ const BranchState = struct {
     down_obs: []usize,
     up_obs: []usize,
     gmi_start: i128,
+    mir_start: i128,
+    rc_fix_start: i128,
 
     fn avgDown(b: *const BranchState) f64 {
         var sum: f64 = 0;
@@ -822,7 +902,7 @@ fn chooseBranchCandidate(node: *const Node, o: Options, bstate: *const BranchSta
     return chosen;
 }
 
-fn search(original: *const model.Model, o: Options, g: Allocator, queue: *std.ArrayList(Node), x: []f64, incumbent: *f64, bound: *f64, nodes: *usize, serial: *usize, bstate: *BranchState, cuts: *usize, exact_stats: *exact_gmi.Stats, dual_stats: *rational_dual.Stats) !Solution {
+fn search(original: *const model.Model, o: Options, g: Allocator, queue: *std.ArrayList(Node), x: []f64, incumbent: *f64, bound: *f64, nodes: *usize, serial: *usize, bstate: *BranchState, cuts: *usize, mir_stats: *exact_mir.Stats, rc_fix_stats: *exact_rc_fix.Stats, exact_stats: *exact_gmi.Stats, dual_stats: *rational_dual.Stats) !Solution {
     var status: Status = .optimal;
     while (queue.items.len > 0) {
         var best: usize = 0;
@@ -832,7 +912,57 @@ fn search(original: *const model.Model, o: Options, g: Allocator, queue: *std.Ar
         }
         var node = queue.orderedRemove(best);
         defer node.deinit();
-        if (node.lp.status == .infeasible) continue;
+        if (node.lp.status == .infeasible) {
+            if (node.rc_cutoff_cap != model.inf) bound.* = @min(bound.*, node.rc_cutoff_cap);
+            continue;
+        }
+
+        // Opt-in bounded subtree node exact-MIR (depth in 1..exact_mir_node_max_depth).
+        if (o.exact_mir and node.depth > 0 and node.depth <= o.exact_mir_node_max_depth and o.exact_mir_node_max_rounds > 0 and node.lp.status == .optimal) {
+            if (!closesGap(node.lower_bound, incumbent.*, o.tolerance) and !isIntegral(&node.m, &node.lp)) {
+                for (0..o.exact_mir_node_max_rounds) |_| {
+                    if (node.lp.status != .optimal or isIntegral(&node.m, &node.lp)) break;
+                    if (nodes.* >= o.max_nodes) {
+                        mir_stats.stopped_budget += 1;
+                        break;
+                    }
+                    if (o.exact_mir_options.max_time_ns) |budget_ns| {
+                        if (o.exact_mir_options.clock != null and mirElapsed(o.exact_mir_options, bstate.mir_start) >= budget_ns) {
+                            mir_stats.stopped_budget += 1;
+                            break;
+                        }
+                    }
+                    const remaining = o.exact_mir_options.max_total_cuts -| mir_stats.admitted;
+                    const limit = @min(o.exact_mir_options.max_cuts_per_round, remaining);
+                    if (limit == 0) {
+                        mir_stats.stopped_budget += 1;
+                        break;
+                    }
+                    mir_stats.rounds += 1;
+                    mir_stats.node_rounds += 1;
+                    const added = try exact_mir.separate(&node.m, &node.lp, limit, o.exact_mir_options, mir_stats);
+                    if (added == 0) break;
+                    mir_stats.node_admitted += added;
+                    cuts.* += added;
+                    const fresh = try solveRelaxation(&node.m, .{ .tolerance = node.relax_tolerance }, null);
+                    node.lp.deinit();
+                    node.lp = fresh;
+                    nodes.* += 1;
+                    if (node.lp.status == .infeasible) {
+                        _ = try relaxationBoundForNode(&node.m, &node.lp, o, dual_stats);
+                        break;
+                    }
+                    if (node.lp.status != .optimal) break;
+                    const tightened_bound = try relaxationBoundForNode(&node.m, &node.lp, o, dual_stats);
+                    node.lower_bound = @max(node.lower_bound, tightened_bound);
+                    if (closesGap(node.lower_bound, incumbent.*, o.tolerance)) break;
+                }
+            }
+            if (node.lp.status == .infeasible) {
+                if (node.rc_cutoff_cap != model.inf) bound.* = @min(bound.*, node.rc_cutoff_cap);
+                continue;
+            }
+        }
 
         // Opt-in bounded subtree node exact-GMI (depth in 1..exact_gmi_node_max_depth).
         // Cuts are appended ONLY to `node.m`, valid exclusively for this node's subtree
@@ -877,7 +1007,10 @@ fn search(original: *const model.Model, o: Options, g: Allocator, queue: *std.Ar
                     if (closesGap(node.lower_bound, incumbent.*, o.tolerance)) break;
                 }
             }
-            if (node.lp.status == .infeasible) continue;
+            if (node.lp.status == .infeasible) {
+                if (node.rc_cutoff_cap != model.inf) bound.* = @min(bound.*, node.rc_cutoff_cap);
+                continue;
+            }
         }
 
         var chosen = chooseBranchCandidate(&node, o, bstate);
@@ -898,7 +1031,7 @@ fn search(original: *const model.Model, o: Options, g: Allocator, queue: *std.Ar
         } else {
             if (node.lp.status != .optimal) return error.RelaxationLimit;
             if (closesGap(node.lower_bound, incumbent.*, o.tolerance)) {
-                bound.* = @min(bound.*, node.lower_bound);
+                bound.* = @min(bound.*, effectiveNodeBound(&node));
                 continue;
             }
             const rounded = try g.dupe(f64, node.lp.x);
@@ -912,9 +1045,62 @@ fn search(original: *const model.Model, o: Options, g: Allocator, queue: *std.Ar
                 try dive(&node, original, o, x, incumbent);
             }
             if (closesGap(node.lower_bound, incumbent.*, o.tolerance)) {
-                bound.* = @min(bound.*, node.lower_bound);
+                bound.* = @min(bound.*, effectiveNodeBound(&node));
                 continue;
             }
+
+            // Opt-in checked exact-rational reduced-cost variable fixing (`exact_rc_fix`).
+            if (o.exact_rc_fix and node.depth <= o.exact_rc_fix_max_depth and incumbent.* < model.inf and chosen != null and nodes.* < o.max_nodes) {
+                var rc_budget_ok = true;
+                if (o.exact_rc_fix_options.max_time_ns) |budget_ns| {
+                    if (o.exact_rc_fix_options.clock != null and rcFixElapsed(o.exact_rc_fix_options, bstate.rc_fix_start) >= budget_ns) {
+                        rc_fix_stats.stopped_budget += 1;
+                        rc_budget_ok = false;
+                    }
+                }
+                if (rc_budget_ok) {
+                    if (exact_rc_fix.deriveSubtreeFromLp(g, &node.m, original, &node.lp, x, o.exact_rc_fix_options, rc_fix_stats, dual_stats)) |*rc_const| {
+                        var rc_proof = rc_const.*;
+                        defer rc_proof.deinit();
+                        if (rc_proof.status == .cutoff) {
+                            node.rc_cutoff_cap = @min(node.rc_cutoff_cap, rc_proof.incumbent_lower_bound);
+                            bound.* = @min(bound.*, node.rc_cutoff_cap);
+                            continue;
+                        } else if (rc_proof.status == .tightened) {
+                            node.rc_cutoff_cap = @min(node.rc_cutoff_cap, rc_proof.incumbent_lower_bound);
+                            for (node.m.variables.items, rc_proof.tightened_lower, rc_proof.tightened_upper) |*v, tlo, thi| {
+                                v.lower = tlo;
+                                v.upper = thi;
+                            }
+                            const basis = if (node.lp.proof.basis) |*b| b else null;
+                            const fresh = try solveRelaxationEx(&node.m, .{ .tolerance = node.relax_tolerance }, basis, true);
+                            node.lp.deinit();
+                            node.lp = fresh;
+                            nodes.* += 1;
+                            if (node.lp.status == .infeasible) {
+                                _ = try relaxationBoundForNode(&node.m, &node.lp, o, dual_stats);
+                                bound.* = @min(bound.*, node.rc_cutoff_cap);
+                                continue;
+                            }
+                            if (node.lp.status != .optimal) return error.RelaxationLimit;
+                            const tightened_lb = try relaxationBoundForNode(&node.m, &node.lp, o, dual_stats);
+                            node.lower_bound = @max(node.lower_bound, tightened_lb);
+                            for (rounded, node.lp.x, original.variables.items) |*dst, xv, b| {
+                                dst.* = if (b.kind != .continuous) @round(xv) else xv;
+                            }
+                            _ = record(original, rounded, o.tolerance, x, incumbent);
+                            if (closesGap(node.lower_bound, incumbent.*, o.tolerance)) {
+                                bound.* = @min(bound.*, effectiveNodeBound(&node));
+                                continue;
+                            }
+                            chosen = chooseBranchCandidate(&node, o, bstate);
+                        }
+                    } else |err| {
+                        if (err == error.OutOfMemory or err == error.SourceMutated) return err;
+                    }
+                }
+            }
+
             if (chosen == null) {
                 var fixed = try node.m.clone(g);
                 defer fixed.deinit();
@@ -927,14 +1113,17 @@ fn search(original: *const model.Model, o: Options, g: Allocator, queue: *std.Ar
                 var recorded = repaired.status == .optimal and record(original, repaired.x, o.tolerance, x, incumbent);
                 // Keep exact-disabled behavior byte-for-byte unchanged. This is
                 // an opt-in incumbent heuristic, not a weaker numerical gate.
-                if (!recorded and (o.exact_gmi or o.exact_presolve or o.exact_probe or o.exact_cover) and repaired.status == .optimal)
+                if (!recorded and (o.exact_gmi or o.exact_presolve or o.exact_probe or o.exact_cover or o.exact_mir or o.exact_rc_fix) and repaired.status == .optimal)
                     recorded = try recordContinuousNeighbors(original, repaired.x, x, incumbent);
                 if (!recorded and o.exact_dual_bound and allIntegersFixed(&node.m, rounded)) {
                     if (repaired.status == .infeasible) {
                         if (rational_dual.certifyInfeasibleLp(g, &node.m, &repaired, o.exact_dual_options, dual_stats)) |*f_const| {
                             var f = f_const.*;
                             defer f.deinit();
-                            if (try f.verify(&node.m)) continue;
+                            if (try f.verify(&node.m)) {
+                                if (node.rc_cutoff_cap != model.inf) bound.* = @min(bound.*, node.rc_cutoff_cap);
+                                continue;
+                            }
                         } else |err| {
                             if (err == error.OutOfMemory) return err;
                         }
@@ -945,7 +1134,7 @@ fn search(original: *const model.Model, o: Options, g: Allocator, queue: *std.Ar
                             if (try exact.verify(&node.m)) {
                                 node.lower_bound = @max(node.lower_bound, exact.lower_bound);
                                 if (closesGap(node.lower_bound, incumbent.*, o.tolerance)) {
-                                    bound.* = @min(bound.*, node.lower_bound);
+                                    bound.* = @min(bound.*, effectiveNodeBound(&node));
                                     continue;
                                 }
                             }
@@ -967,13 +1156,13 @@ fn search(original: *const model.Model, o: Options, g: Allocator, queue: *std.Ar
                 // Never close an integral-looking node using a merely tolerant
                 // LP objective. Its rigorous lower bound must close the gap.
                 if (!closesGap(node.lower_bound, incumbent.*, o.tolerance)) return error.UncertifiedRelaxationBound;
-                bound.* = @min(bound.*, node.lower_bound);
+                bound.* = @min(bound.*, effectiveNodeBound(&node));
                 continue;
             }
         }
         if (nodes.* >= o.max_nodes or o.max_nodes - nodes.* < 2) {
             status = .node_limit;
-            bound.* = @min(bound.*, node.lower_bound);
+            bound.* = @min(bound.*, effectiveNodeBound(&node));
             break;
         }
         var pair = try children(&node, chosen.?, o, serial.*, dual_stats);
@@ -1081,7 +1270,7 @@ fn search(original: *const model.Model, o: Options, g: Allocator, queue: *std.Ar
     if (status == .optimal) bound.* = @min(bound.*, incumbent.*);
     if (status == .node_limit) {
         bound.* = @min(bound.*, incumbent.*);
-        for (queue.items) |n| bound.* = @min(bound.*, n.lower_bound);
+        for (queue.items) |n| bound.* = @min(bound.*, effectiveNodeBound(&n));
     }
     return .{ .allocator = g, .status = status, .x = x, .objective = incumbent.*, .best_bound = bound.*, .nodes = nodes.*, .cuts = cuts.* };
 }
