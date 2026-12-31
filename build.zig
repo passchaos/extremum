@@ -53,4 +53,10 @@ pub fn build(b: *std.Build) void {
     const run_v018 = b.addRunArtifact(v018_bench);
     if (b.args) |args| run_v018.addArgs(args);
     b.step("bench-v018", "Measure v0.1.8 exact rational 0-1 coefficient tightening and zero-tolerance certified primal heuristics").dependOn(&run_v018.step);
+    const conflict_example = b.addExecutable(.{ .name = "extremum-exact-conflict-example", .root_module = b.createModule(.{ .root_source_file = b.path("examples/exact_conflict.zig"), .target = target, .optimize = optimize, .imports = &.{.{ .name = "extremum", .module = mod }} }) });
+    b.step("example-exact-conflict", "Run an ordinary public extremum.exact_conflict and extremum.exact_implied_bounds consumer").dependOn(&b.addRunArtifact(conflict_example).step);
+    const v019_bench = b.addExecutable(.{ .name = "extremum-v019-bench", .root_module = b.createModule(.{ .root_source_file = b.path("bench/v019.zig"), .target = target, .optimize = optimize, .imports = &.{.{ .name = "extremum", .module = mod }} }) });
+    const run_v019 = b.addRunArtifact(v019_bench);
+    if (b.args) |args| run_v019.addArgs(args);
+    b.step("bench-v019", "Measure v0.1.9 exact rational 0-1 conflict graph, clique cuts, and implied bounds").dependOn(&run_v019.step);
 }

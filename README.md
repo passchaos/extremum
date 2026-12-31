@@ -1,4 +1,4 @@
-# extremum 0.1.8
+# extremum 0.1.9
 
 **MILP safety erratum:** do not rely on v0.1.0 (`6fa047f`) MILP results.
 Independent adversarial review found an invalid cover cut from rounded sums,
@@ -412,6 +412,58 @@ reduces nodes `21 -> 10` and unlocks `6` RC fixes at a `36.447 ms` wall-time
 cost. See [`docs/exact_coeff_tighten_primal.md`](docs/exact_coeff_tighten_primal.md)
 and [`bench/V018_VERIFICATION.md`](bench/V018_VERIFICATION.md).
 
+## Checked exact-rational 0–1 conflict graph, clique cuts & implied bounds (v0.1.9)
+
+`extremum.exact_conflict` and `extremum.exact_implied_bounds` add two orthogonal,
+opt-in (`default = false`) checked `i128` / `i256` exact-rational MILP engines,
+preserving **100% bit-for-bit default-off parity** vs published v0.1.8 (`306ecb00`):
+
+- **Checked exact-rational 0–1 conflict graph, clique cuts & node propagation
+  (`extremum.exact_conflict`, `milp.Options.exact_conflict_clique: bool = false`,
+  `exact_conflict_max_rounds: usize = 2`)**: deduces pairwise binary literal
+  conflicts `val(a, x) + val(b, x) <= 1` (`l in {x_j, 1 - x_j}`) and unary fixings
+  strictly from checked exact row lower activities (`EdgeOrigin.row`, failing closed
+  on unbounded activities) and bounded exact FBBT probing chains (`EdgeOrigin.probe`),
+  with every edge backed by a replayable `ConflictEdgeProof`. Separates violated
+  conflict-clique cuts `sum_{l in Q} val(l, x) <= 1` (`|Q| >= 3`) via deterministic
+  bounded Bron-Kerbosch + greedy search with self-contained `CliqueProof.verify`
+  re-checking all `|Q|*(|Q|-1)/2` pairwise edges in exact `Rational`, and propagates
+  proven implications inside B&B nodes with zero tolerance (`propagateNode`).
+- **Checked exact-rational implied / variable bounds (`extremum.exact_implied_bounds`,
+  `milp.Options.exact_implied_bounds: bool = false`,
+  `exact_implied_bounds_max_rounds: usize = 2`)**: deduces binary-conditional
+  upper/lower bounds `x_k <= b_0 + (b_1 - b_0) x_j` and `x_k >= b_0 + (b_1 - b_0) x_j`
+  from finite model rows in exact `Rational`, clears denominators via exact LCM/GCD
+  to primitive `i128` integers (`gcd == 1`) with lossless binary64 round-trip and
+  self-contained `ImpliedBoundProof.verify`, tightens global/node bounds (inward
+  exact integers / outward binary64 continuous bounds), and separates violated
+  disaggregated VUB/VLB cuts on mixed-integer relaxations.
+
+```sh
+$ZIG build example-exact-conflict -Doptimize=ReleaseSafe
+$ZIG build bench-v019 -Doptimize=ReleaseFast
+```
+
+On `MaxIndSet24`, `exact_conflict_clique` discovers `72` conflict edges, separates
+`14` clique cuts, propagates `19` node fixings/cutoffs, and speeds up solve time by
+**16.52x** (`1058.762 -> 64.107 ms`, `231 -> 7` nodes, **33.0x** fewer nodes); on
+`ConfPack20`, `exact_conflict_clique` propagates `570` node fixings (`1124.772 ->
+943.087 ms`, **1.19x**) and `cg+cover+rc_fix` reaches **2.82x** (`398.467 ms`, `195`
+nodes); on `K8`, `exact_conflict_clique` speeds up solve time by **1.20x** (`374.530 ->
+313.171 ms`, `87 -> 71` nodes). On multi-commodity network design (`NetDes24`),
+where tight aggregate capacities `sum_c q_{i,c} <= (sum_c u_{i,c}) y_i` prevent 1-row
+`exact_coeff_tighten` from tightening anything (`456.580 ms`, `243` nodes),
+`exact_implied_bounds` disaggregates all `48` individual VUBs, adds `17` cuts, and
+cuts nodes `243 -> 135` (`451.141 -> 343.688 ms`, **1.31x**); on standalone
+`LotSize16` and `BigMFac14`, `exact_implied_bounds` reaches **3.75x** (`822.625 ->
+219.329 ms`, `351 -> 51` nodes) and **4.03x** (`381.893 -> 94.801 ms`, `595 -> 95`
+nodes). Honest disclosure: on `GAP3x10` (where SOS1 rows already encode 3-cliques),
+standalone `exact_conflict_clique` (`429.580 ms`) and `exact_implied_bounds`
+(`434.185 ms`) are `~1–2%` slower than default (`425.733 ms`); on `K8`,
+`exact_implied_bounds` adds `7` topological cuts without reducing nodes (`374.530 ->
+503.173 ms`, `0.74x`). See [`docs/exact_conflict_implied_bounds.md`](docs/exact_conflict_implied_bounds.md)
+and [`bench/V019_VERIFICATION.md`](bench/V019_VERIFICATION.md).
+
 ## Modules and implemented algorithms
 
 | Module | v0.1 implementation |
@@ -424,6 +476,8 @@ and [`bench/V018_VERIFICATION.md`](bench/V018_VERIFICATION.md).
 | `exact_rc_fix.zig` | Opt-in checked-i128/i256 exact-rational reduced-cost variable fixing (strict `>` tie preservation, subtree restriction & cutoff certificates, `RcFixProof.verify`) |
 | `exact_mir.zig` | Opt-in checked-i128/i256 exact-rational 1-row MIR / c-MIR cuts over bounded mixed continuous/integer/binary rows, primitive integer scaling, `MirProof.verify`, atomic batch admission |
 | `exact_coeff_tighten.zig` | Opt-in checked-i128/i256 exact-rational 0–1 big-M / row coefficient tightening on `<=` / `>=` rows, `CoeffTightenProof.verify`, `Clock.now` immutability, OOM-atomic rollback |
+| `exact_conflict.zig` | Opt-in checked-i128/i256 exact-rational 0–1 conflict & probing implication graph (`ConflictEdgeProof`), Bron-Kerbosch clique cut separation (`CliqueProof.verify`), and zero-tolerance node propagation |
+| `exact_implied_bounds.zig` | Opt-in checked-i128/i256 exact-rational binary-conditional implied/variable bounds, primitive integer disaggregated VUB/VLB cuts (`ImpliedBoundProof.verify`), and global/node propagation |
 | `exact_heuristic.zig` | Opt-in deterministic zero-tolerance exact-certified primal heuristics (lock rounding, repair diving with compact residual continuous LP, RINS & local-branching polish), dual `certificate.Sum` + exact `Rational` `PrimalProof.verify` |
 | `certificate.zig` | Standalone LP numerical verification and allocation-free checked i128 rational Farkas, optimality, and primal-ray proof verification |
 | `rational_basis.zig` | Standalone checked-i128 dense/CSR reduced structural-basis recovery, owned projections, exact identity replay and outward binary64 enclosure |
