@@ -1,4 +1,4 @@
-# extremum 0.1.9
+# extremum 0.2.0
 
 **MILP safety erratum:** do not rely on v0.1.0 (`6fa047f`) MILP results.
 Independent adversarial review found an invalid cover cut from rounded sums,
@@ -13,7 +13,7 @@ A standalone, **pure Zig 0.16.0**, CPU mathematical-programming foundation for
 The exported module is `extremum`; the installed executable is
 `zig-out/bin/extremum`. Nothing in this package imports or modifies sibling repos.
 
-**Maturity:** a tested v0.1 numerical solver, not an industrial replacement for
+**Maturity:** a tested v0.2 numerical solver, not an industrial replacement for
 HiGHS/CBC/OSQP/Clarabel. The limitations below are part of its API contract. No
 head-to-head superiority or production-scale global-proof claim is made.
 
@@ -69,6 +69,7 @@ Other entry points:
 - `addSecondOrderCone(normal, tangent1, tangent2, mu)` for
   `sqrt(tangent1^2 + tangent2^2) <= mu * normal`;
 - `solveMilp(options)`, `solveQp(options)`, `solveSocp(options)`;
+- `solveBarrier(options)` for explicitly selected certified LP/QP/SOC optimization;
 - `solveLpWarm(options, &previous.proof.basis.?)`, after incremental bound changes.
 
 MPS/LP maximization objectives are normalized to minimization internally. The
@@ -464,9 +465,53 @@ standalone `exact_conflict_clique` (`429.580 ms`) and `exact_implied_bounds`
 503.173 ms`, `0.74x`). See [`docs/exact_conflict_implied_bounds.md`](docs/exact_conflict_implied_bounds.md)
 and [`bench/V019_VERIFICATION.md`](bench/V019_VERIFICATION.md).
 
+## Certified barrier optimization & exact primal LNS (v0.2.0)
+
+Two explicitly selected APIs extend the v0.1.9 baseline without changing the
+trusted exact certificate kernel, legacy LP/ADMM defaults, or default-off MILP
+decisions:
+
+- **`extremum.barrier` / `Model.solveBarrier`**: infeasible-start Mehrotra
+  predictor/corrector LP and convex QP optimization with Nesterov–Todd scaling
+  for ordinary and rotated second-order cones. Box/ranged/equality constraints,
+  sparse symmetric PSD Q, 3D Model cones, and arbitrary affine higher-dimensional
+  `Options.conic_constraints` are supported. `optimal` requires an independently
+  verified `BarrierCertificate`: original-Hessian PSD, outward primal feasibility,
+  zero-tolerance exact dual-cone membership, and an outward Lagrangian lower bound
+  and gap. Residuals are charged at finite bounds or certified retained curvature,
+  not rounded to zero. Primal feasibility is **tolerance-qualified**; this is not
+  a zero-tolerance MILP admission path.
+- **`extremum.exact_lns` / `milp.Options.exact_rins_dins = true`** (default
+  `false`): deterministic bounded RINS, distance-induced neighborhoods, binary
+  local branching, and incumbent-guided LP diving. Every offered improvement
+  passes `exact_heuristic.certifyPrimalPoint` on the original unpresolved model
+  in both exact product-sum and checked Rational arithmetic, with **zero**
+  feasibility/integrality tolerance. Owned proofs, callback authentication,
+  shallow-node budgets, and serial sub-MIPs preserve deterministic admission.
+
+Normalized objective/bound fields are minimization values; barrier's
+`source_objective` / `source_dual_bound` restore maximization signs. Existing
+`solveQp` / `solveSocp` remain ADMM; integer tags in barrier mean the continuous
+relaxation, not MIQP/MISOCP solving.
+
+```sh
+$ZIG build example-barrier-lns -Doptimize=ReleaseSafe
+$ZIG build bench-v020 -Doptimize=ReleaseFast
+python3 bench/fraction_v020.py --zig "$ZIG"
+```
+
+**Performance limits are intentional disclosures:** factorization uses dense
+workspaces and compressed sparse factors, not a multifrontal implementation.
+The paired fixtures include certification overhead absent from legacy ADMM;
+barrier can be slower despite fewer iterations. On the measured MILPs, LNS
+increased runtime without reducing branch-and-bound nodes, even when it found
+a certified incumbent. No industrial-solver superiority is claimed.
+See [the exact API/proof contract](docs/barrier_lns.md) and
+[qualification and paired timings](bench/V020_VERIFICATION.md).
+
 ## Modules and implemented algorithms
 
-| Module | v0.1 implementation |
+| Module | Implementation |
 |---|---|
 | `sparse.zig` | CSC/CSR, coalesced triplets, linear-time transpose, SpMV, contiguous column/row slices; threshold Markowitz LU; product-form rank-one eta updates and automatic refactor; exact minimum-degree symbolic ordering and sparse-factor LDLᵀ |
 | `simplex.zig`, `revised.zig` | Default two-phase sparse revised primal simplex; warm revised dual reoptimization; Devex reference-weight updates, optional recomputed primal steepest-edge pricing, Harris feasibility window, Bland mode/tie breaking; dense dictionary reference/fallback and snapshots |
@@ -479,6 +524,8 @@ and [`bench/V019_VERIFICATION.md`](bench/V019_VERIFICATION.md).
 | `exact_conflict.zig` | Opt-in checked-i128/i256 exact-rational 0–1 conflict & probing implication graph (`ConflictEdgeProof`), Bron-Kerbosch clique cut separation (`CliqueProof.verify`), and zero-tolerance node propagation |
 | `exact_implied_bounds.zig` | Opt-in checked-i128/i256 exact-rational binary-conditional implied/variable bounds, primitive integer disaggregated VUB/VLB cuts (`ImpliedBoundProof.verify`), and global/node propagation |
 | `exact_heuristic.zig` | Opt-in deterministic zero-tolerance exact-certified primal heuristics (lock rounding, repair diving with compact residual continuous LP, RINS & local-branching polish), dual `certificate.Sum` + exact `Rational` `PrimalProof.verify` |
+| `exact_lns.zig` | Opt-in deterministic RINS/DINS/local-branching/guided-diving neighborhoods; zero-tolerance original-model `PrimalProof` admission and callback authentication |
+| `barrier.zig` | Mehrotra/Nesterov–Todd LP/QP/SOC/rotated-SOC solver; original-coordinate `BarrierCertificate`, exact dual-cone membership, outward residual-compensated dual bounds |
 | `certificate.zig` | Standalone LP numerical verification and allocation-free checked i128 rational Farkas, optimality, and primal-ray proof verification |
 | `rational_basis.zig` | Standalone checked-i128 dense/CSR reduced structural-basis recovery, owned projections, exact identity replay and outward binary64 enclosure |
 | `exact_gmi.zig` | Opt-in source-bound root & bounded-subtree exact GMI compiler, multi-round cut loop, exact primitive stored rows, full proof replay, atomic batch admission |
@@ -631,6 +678,15 @@ independent validation. Quadratic/conic models use the Zig builder.
 
 ## Validation
 
+The v0.2.0 suite passes **221/221 tests** in fresh-cache Debug, ReleaseSafe, and
+ReleaseFast builds, plus **9/9 public examples** and a static **0.2.0** CLI.
+The independent **384-model Fraction corpus has 0 violations**, bit-identical
+three-mode results, **1344/1344 thread pairs per mode**, and **2304/2304**
+default-off comparisons against frozen v0.1.9. Full results and paired
+ReleaseFast measurements are recorded in
+[`bench/V020_VERIFICATION.md`](bench/V020_VERIFICATION.md). The earlier results
+below are historical, not replacements for the current qualification.
+
 The v0.1.5 solver passes **145/145 tests in Debug, ReleaseSafe and
 ReleaseFast**, including exercised exhaustive OOM paths and 12-class `Clock.now`
 source-mutation controls (see [`bench/V015_VERIFICATION.md`](bench/V015_VERIFICATION.md)
@@ -690,7 +746,9 @@ single-run solve-only wall times, not cross-solver performance comparisons.
 - Full two-sided Ruiz scaling, conic KKT polishing, and independent QP/SOCP
   infeasible/unbounded certificates. ADMM may return `iteration_limit`; convexity
   is now certified on the original assembled Hessian without regularization;
-  numerical ADMM/KKT residuals are still not exact optimality proofs.
+  numerical ADMM/KKT residuals are still not exact optimality proofs. The new
+  explicitly selected barrier does certify dual bounds but has no homogeneous
+  self-dual infeasibility/unboundedness embedding or general nonlinear support.
 - Broad Netlib/MIPLIB regression and reproducible HiGHS/CBC/OSQP/Clarabel comparisons.
 
 The API, ownership discipline, trusted exact kernel, deterministic algorithms and

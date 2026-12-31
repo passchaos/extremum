@@ -249,6 +249,9 @@ pub const Model = struct {
     pub fn solveSocp(m: *const Model, o: @import("qp.zig").Options) !@import("qp.zig").Solution {
         return m.solveQp(o);
     }
+    pub fn solveBarrier(m: *const Model, o: @import("barrier.zig").Options) !@import("barrier.zig").Solution {
+        return @import("barrier.zig").solve(m, o);
+    }
 };
 pub const LpSolution = struct {
     allocator: Allocator,

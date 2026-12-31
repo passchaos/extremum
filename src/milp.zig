@@ -11,6 +11,7 @@ const exact_conflict = @import("exact_conflict.zig");
 const exact_implied_bounds = @import("exact_implied_bounds.zig");
 const exact_cover = @import("exact_cover.zig");
 const exact_heuristic = @import("exact_heuristic.zig");
+const exact_lns = @import("exact_lns.zig");
 const exact_mir = @import("exact_mir.zig");
 const exact_rc_fix = @import("exact_rc_fix.zig");
 const exact_gmi = @import("exact_gmi.zig");
@@ -43,6 +44,10 @@ pub const Options = struct {
     exact_primal_heuristic: bool = false,
     exact_heuristic_max_depth: usize = 1,
     exact_heuristic_options: exact_heuristic.Options = .{},
+    exact_rins_dins: bool = false,
+    exact_rins_dins_max_depth: usize = 4,
+    exact_rins_dins_frequency: usize = 8,
+    exact_lns_options: exact_lns.Options = .{},
     exact_cover: bool = false,
     exact_cover_max_rounds: usize = 2,
     exact_cover_options: exact_cover.Options = .{},
@@ -76,6 +81,7 @@ pub const Solution = struct {
     exact_conflict_stats: exact_conflict.Stats = .{},
     exact_implied_bounds_stats: exact_implied_bounds.Stats = .{},
     exact_heuristic_stats: exact_heuristic.Stats = .{},
+    exact_lns_stats: exact_lns.Stats = .{},
     exact_cover_stats: exact_cover.Stats = .{},
     exact_mir_stats: exact_mir.Stats = .{},
     exact_rc_fix_stats: exact_rc_fix.Stats = .{},
@@ -271,6 +277,15 @@ fn heuristicClockNow(o: exact_heuristic.Options) i128 {
 }
 fn heuristicElapsed(o: exact_heuristic.Options, start: i128) u64 {
     const subtraction = @subWithOverflow(heuristicClockNow(o), start);
+    if (subtraction[1] != 0) return 0;
+    const d = subtraction[0];
+    return if (d > 0) @intCast(@min(d, std.math.maxInt(u64))) else 0;
+}
+fn lnsClockNow(o: exact_lns.Options) i128 {
+    return if (o.clock) |c| c.now(c.context) else 0;
+}
+fn lnsElapsed(o: exact_lns.Options, start: i128) u64 {
+    const subtraction = @subWithOverflow(lnsClockNow(o), start);
     if (subtraction[1] != 0) return 0;
     const d = subtraction[0];
     return if (d > 0) @intCast(@min(d, std.math.maxInt(u64))) else 0;
@@ -487,7 +502,7 @@ fn children(
     }
 
     const basis = if (parent_lp.proof.basis) |*b| b else null;
-    const wdr = o.exact_mir or o.exact_rc_fix or o.exact_coeff_tighten or o.exact_primal_heuristic or o.exact_conflict_clique or o.exact_implied_bounds;
+    const wdr = o.exact_mir or o.exact_rc_fix or o.exact_coeff_tighten or o.exact_primal_heuristic or o.exact_rins_dins or o.exact_conflict_clique or o.exact_implied_bounds;
     var jobs = [_]Job{ .{ .m = &left, .basis = basis, .tolerance = parent.relax_tolerance, .warm_drift_retry = wdr }, .{ .m = &right, .basis = basis, .tolerance = parent.relax_tolerance, .warm_drift_retry = wdr } };
     if (!left_pruned and !right_pruned) {
         if (o.threads > 1) {
@@ -514,7 +529,67 @@ fn children(
         .{ .m = right, .lp = if (right_pruned) null else jobs[1].result.?, .lower_bound = right_bound, .relax_tolerance = parent.relax_tolerance, .rc_cutoff_cap = parent.rc_cutoff_cap, .depth = parent.depth + 1, .serial = serial + 1 },
     };
 }
+// Timing callbacks are caller code. Keep the complete opt-in solve on an owned,
+// stable source, including the observations outside exact_lns.search itself.
+const LnsClockGuard = struct {
+    original: *const model.Model,
+    snapshot: *const model.Model,
+    clock: exact_lns.Clock,
+    mutated: bool = false,
+
+    fn matches(a: *const model.Model, b: *const model.Model) bool {
+        if (a.variables.items.len != b.variables.items.len or
+            a.constraints.items.len != b.constraints.items.len or
+            a.quadratic.items.len != 0 or b.quadratic.items.len != 0 or
+            a.cones.items.len != 0 or b.cones.items.len != 0 or
+            a.objective_sense != b.objective_sense or
+            @as(u64, @bitCast(a.objective_offset)) != @as(u64, @bitCast(b.objective_offset))) return false;
+        for (a.variables.items, b.variables.items) |av, bv| {
+            if (av.kind != bv.kind or
+                @as(u64, @bitCast(av.lower)) != @as(u64, @bitCast(bv.lower)) or
+                @as(u64, @bitCast(av.upper)) != @as(u64, @bitCast(bv.upper)) or
+                @as(u64, @bitCast(av.cost)) != @as(u64, @bitCast(bv.cost))) return false;
+        }
+        for (a.constraints.items, b.constraints.items) |ar, br| {
+            if (ar.terms.len != br.terms.len or
+                @as(u64, @bitCast(ar.lower)) != @as(u64, @bitCast(br.lower)) or
+                @as(u64, @bitCast(ar.upper)) != @as(u64, @bitCast(br.upper))) return false;
+            for (ar.terms, br.terms) |at, bt| {
+                if (at.variable != bt.variable or
+                    @as(u64, @bitCast(at.coefficient)) != @as(u64, @bitCast(bt.coefficient))) return false;
+            }
+        }
+        return true;
+    }
+
+    fn now(context: *anyopaque) i128 {
+        const guard: *@This() = @ptrCast(@alignCast(context));
+        guard.mutated = guard.mutated or !matches(guard.snapshot, guard.original);
+        const t = guard.clock.now(guard.clock.context);
+        guard.mutated = guard.mutated or !matches(guard.snapshot, guard.original);
+        return t;
+    }
+};
+
 pub fn solve(original: *const model.Model, o: Options) !Solution {
+    if (!o.exact_rins_dins or o.exact_lns_options.clock == null) return solveInternal(original, o);
+    if (o.threads == 0 or o.max_nodes == 0 or !std.math.isFinite(o.tolerance) or o.tolerance <= 0) return error.InvalidOptions;
+    if (original.quadratic.items.len != 0 or original.cones.items.len != 0) return error.NotLinear;
+    var snapshot = try original.clone(original.allocator);
+    defer snapshot.deinit();
+    var guard = LnsClockGuard{ .original = original, .snapshot = &snapshot, .clock = o.exact_lns_options.clock.? };
+    var guarded_options = o;
+    guarded_options.exact_lns_options.clock = .{ .context = &guard, .now = LnsClockGuard.now };
+    var result = solveInternal(&snapshot, guarded_options) catch |err| {
+        if (guard.mutated or !LnsClockGuard.matches(&snapshot, original)) return error.SourceMutated;
+        return err;
+    };
+    errdefer result.deinit();
+    if (guard.mutated or !LnsClockGuard.matches(&snapshot, original)) return error.SourceMutated;
+    return result;
+}
+
+fn solveInternal(original: *const model.Model, o: Options) !Solution {
     if (o.threads == 0 or o.max_nodes == 0 or !std.math.isFinite(o.tolerance) or o.tolerance <= 0) return error.InvalidOptions;
     if (original.quadratic.items.len != 0 or original.cones.items.len != 0) return error.NotLinear;
     const g = original.allocator;
@@ -532,6 +607,7 @@ pub fn solve(original: *const model.Model, o: Options) !Solution {
     var conflict_stats = exact_conflict.Stats{};
     var implied_bounds_stats = exact_implied_bounds.Stats{};
     var heuristic_stats = exact_heuristic.Stats{};
+    var lns_stats = exact_lns.Stats{};
     var cover_stats = exact_cover.Stats{};
     var mir_stats = exact_mir.Stats{};
     var rc_fix_stats = exact_rc_fix.Stats{};
@@ -541,6 +617,9 @@ pub fn solve(original: *const model.Model, o: Options) !Solution {
     const mir_start = if (o.exact_mir) mirClockNow(o.exact_mir_options) else 0;
     const rc_fix_start = if (o.exact_rc_fix) rcFixClockNow(o.exact_rc_fix_options) else 0;
     const heuristic_start = if (o.exact_primal_heuristic) heuristicClockNow(o.exact_heuristic_options) else 0;
+    const lns_start = if (o.exact_rins_dins) lnsClockNow(o.exact_lns_options) else 0;
+    var root_lp_x_owned: ?[]f64 = null;
+    defer if (root_lp_x_owned) |rx| g.free(rx);
     var conflict_graph_owned: ?exact_conflict.ConflictGraph = null;
     defer if (conflict_graph_owned) |*cg| cg.deinit();
     var implied_table_owned: ?exact_implied_bounds.ImpliedBoundTable = null;
@@ -575,6 +654,7 @@ pub fn solve(original: *const model.Model, o: Options) !Solution {
                     .exact_presolve_stats = presolve_stats,
                     .exact_coeff_tighten_stats = coeff_tighten_stats,
                     .exact_heuristic_stats = heuristic_stats,
+                    .exact_lns_stats = lns_stats,
                     .exact_cover_stats = cover_stats,
                     .exact_mir_stats = mir_stats,
                     .exact_rc_fix_stats = rc_fix_stats,
@@ -672,6 +752,7 @@ pub fn solve(original: *const model.Model, o: Options) !Solution {
                     .exact_conflict_stats = conflict_stats,
                     .exact_implied_bounds_stats = implied_bounds_stats,
                     .exact_heuristic_stats = heuristic_stats,
+                    .exact_lns_stats = lns_stats,
                     .exact_cover_stats = cover_stats,
                     .exact_mir_stats = mir_stats,
                     .exact_rc_fix_stats = rc_fix_stats,
@@ -821,6 +902,9 @@ pub fn solve(original: *const model.Model, o: Options) !Solution {
                 relax = fresh;
             }
         }
+        if (o.exact_rins_dins and relax.status == .optimal) {
+            root_lp_x_owned = try g.dupe(f64, relax.x);
+        }
         const root_bound = try relaxationBoundForNode(&root, &relax, o, &dual_stats);
         try queue.append(g, .{ .m = root, .lp = relax, .lower_bound = root_bound, .relax_tolerance = lp_options.tolerance, .depth = 0, .serial = 0 });
     }
@@ -860,15 +944,17 @@ pub fn solve(original: *const model.Model, o: Options) !Solution {
         .mir_start = mir_start,
         .rc_fix_start = rc_fix_start,
         .heuristic_start = heuristic_start,
+        .lns_start = lns_start,
     };
     const cg_ptr: ?*const exact_conflict.ConflictGraph = if (conflict_graph_owned) |*cg| cg else null;
     const ib_ptr: ?*const exact_implied_bounds.ImpliedBoundTable = if (implied_table_owned) |*tbl| tbl else null;
-    var result = try search(original, rc_base, o, g, &queue, x, &incumbent, &bound, &nodes, &serial, &bstate, &cuts, cg_ptr, &conflict_stats, ib_ptr, &implied_bounds_stats, &heuristic_stats, &mir_stats, &rc_fix_stats, &exact_stats, &dual_stats);
+    var result = try search(original, rc_base, o, g, &queue, x, &incumbent, &bound, &nodes, &serial, &bstate, &cuts, cg_ptr, &conflict_stats, ib_ptr, &implied_bounds_stats, &heuristic_stats, &lns_stats, root_lp_x_owned, &mir_stats, &rc_fix_stats, &exact_stats, &dual_stats);
     result.exact_presolve_stats = presolve_stats;
     result.exact_coeff_tighten_stats = coeff_tighten_stats;
     result.exact_conflict_stats = conflict_stats;
     result.exact_implied_bounds_stats = implied_bounds_stats;
     result.exact_heuristic_stats = heuristic_stats;
+    result.exact_lns_stats = lns_stats;
     result.exact_cover_stats = cover_stats;
     result.exact_mir_stats = mir_stats;
     result.exact_rc_fix_stats = rc_fix_stats;
@@ -1004,7 +1090,7 @@ fn dive(node: *const Node, original: *const model.Model, o: Options, x: []f64, i
         const v = &m.variables.items[j];
         if (target < lp.x[j]) v.upper = target else v.lower = target;
         const warm = if (lp.proof.basis) |*b| b else null;
-        const next = try solveRelaxationEx(&m, .{ .tolerance = node.relax_tolerance }, warm, o.exact_mir or o.exact_rc_fix or o.exact_coeff_tighten or o.exact_primal_heuristic or o.exact_conflict_clique or o.exact_implied_bounds);
+        const next = try solveRelaxationEx(&m, .{ .tolerance = node.relax_tolerance }, warm, o.exact_mir or o.exact_rc_fix or o.exact_coeff_tighten or o.exact_primal_heuristic or o.exact_rins_dins or o.exact_conflict_clique or o.exact_implied_bounds);
         lp.deinit();
         lp = next;
     }
@@ -1020,6 +1106,7 @@ const BranchState = struct {
     mir_start: i128,
     rc_fix_start: i128,
     heuristic_start: i128,
+    lns_start: i128,
 
     fn avgDown(b: *const BranchState) f64 {
         var sum: f64 = 0;
@@ -1115,7 +1202,7 @@ fn chooseBranchCandidate(node: *const Node, o: Options, bstate: *const BranchSta
     return chosen;
 }
 
-fn search(original: *const model.Model, rc_base: *const model.Model, o: Options, g: Allocator, queue: *std.ArrayList(Node), x: []f64, incumbent: *f64, bound: *f64, nodes: *usize, serial: *usize, bstate: *BranchState, cuts: *usize, conflict_graph: ?*const exact_conflict.ConflictGraph, conflict_stats: *exact_conflict.Stats, implied_table: ?*const exact_implied_bounds.ImpliedBoundTable, implied_stats: *exact_implied_bounds.Stats, heuristic_stats: *exact_heuristic.Stats, mir_stats: *exact_mir.Stats, rc_fix_stats: *exact_rc_fix.Stats, exact_stats: *exact_gmi.Stats, dual_stats: *rational_dual.Stats) !Solution {
+fn search(original: *const model.Model, rc_base: *const model.Model, o: Options, g: Allocator, queue: *std.ArrayList(Node), x: []f64, incumbent: *f64, bound: *f64, nodes: *usize, serial: *usize, bstate: *BranchState, cuts: *usize, conflict_graph: ?*const exact_conflict.ConflictGraph, conflict_stats: *exact_conflict.Stats, implied_table: ?*const exact_implied_bounds.ImpliedBoundTable, implied_stats: *exact_implied_bounds.Stats, heuristic_stats: *exact_heuristic.Stats, lns_stats: *exact_lns.Stats, root_lp_x: ?[]const f64, mir_stats: *exact_mir.Stats, rc_fix_stats: *exact_rc_fix.Stats, exact_stats: *exact_gmi.Stats, dual_stats: *rational_dual.Stats) !Solution {
     var status: Status = .optimal;
     while (queue.items.len > 0) {
         var best: usize = 0;
@@ -1290,6 +1377,63 @@ fn search(original: *const model.Model, rc_base: *const model.Model, o: Options,
             if (node.depth == 0 and incumbent.* == model.inf) {
                 try pump(&node, original, o, x, incumbent);
                 try dive(&node, original, o, x, incumbent);
+                // If `exact_rins_dins` is enabled without `exact_primal_heuristic` and root still lacks an incumbent,
+                // run one lightweight exact repair dive to seed an initial certified incumbent for RINS/DINS!
+                if (o.exact_rins_dins and incumbent.* == model.inf) {
+                    const seed_opts = exact_heuristic.Options{
+                        .lock_rounding = true,
+                        .repair_diving = true,
+                        .rins = false,
+                        .local_branching = false,
+                        .max_dive_steps = 20,
+                    };
+                    if (exact_heuristic.search(g, original, &node.m, &node.lp.?, null, seed_opts, null)) |maybe_seed| {
+                        if (maybe_seed) |seed_const| {
+                            var sp = seed_const;
+                            defer sp.deinit();
+                            if (try sp.verify(original)) _ = record(original, sp.x, 0, x, incumbent);
+                        }
+                    } else |err| {
+                        if (err == error.OutOfMemory) return err;
+                    }
+                }
+            }
+            // Opt-in zero-tolerance exact-rational RINS / DINS / Local-Branching / Guided-Diving LNS (`exact_rins_dins`).
+            if (o.exact_rins_dins and incumbent.* < model.inf and chosen != null and !closesGap(node.lower_bound, incumbent.*, o.tolerance)) {
+                const freq_ok = node.depth == 0 or
+                    (node.depth <= o.exact_rins_dins_max_depth and
+                        (o.exact_rins_dins_frequency <= 1 or node.serial % o.exact_rins_dins_frequency == 0));
+                if (freq_ok and nodes.* < o.max_nodes) {
+                    var lns_budget_ok = true;
+                    if (o.exact_lns_options.max_time_ns) |budget_ns| {
+                        if (o.exact_lns_options.clock != null and lnsElapsed(o.exact_lns_options, bstate.lns_start) >= budget_ns) {
+                            lns_stats.stopped_budget += 1;
+                            lns_budget_ok = false;
+                        }
+                    }
+                    if (lns_budget_ok) {
+                        var lns_opts = o.exact_lns_options;
+                        if (node.depth > 0) {
+                            lns_opts.rins_max_nodes = @min(lns_opts.rins_max_nodes, 18);
+                            lns_opts.dins_max_nodes = @min(lns_opts.dins_max_nodes, 18);
+                            lns_opts.local_branching = false;
+                            lns_opts.guided_diving = false;
+                        }
+                        if (exact_lns.search(g, original, &node.m, &node.lp.?, x, root_lp_x, lns_opts, lns_stats)) |maybe_lns| {
+                            if (maybe_lns) |lns_const| {
+                                var lns_res = lns_const;
+                                defer lns_res.deinit();
+                                if (try lns_res.verify(original)) {
+                                    if (record(original, lns_res.proof.x, 0, x, incumbent)) {
+                                        lns_stats.admitted += 1;
+                                    }
+                                }
+                            }
+                        } else |err| {
+                            if (err == error.OutOfMemory or err == error.SourceMutated) return err;
+                        }
+                    }
+                }
             }
             if (closesGap(node.lower_bound, incumbent.*, o.tolerance)) {
                 bound.* = @min(bound.*, effectiveNodeBound(&node));
@@ -1360,7 +1504,7 @@ fn search(original: *const model.Model, rc_base: *const model.Model, o: Options,
                 var recorded = repaired.status == .optimal and record(original, repaired.x, o.tolerance, x, incumbent);
                 // Keep exact-disabled behavior byte-for-byte unchanged. This is
                 // an opt-in incumbent heuristic, not a weaker numerical gate.
-                if (!recorded and (o.exact_gmi or o.exact_presolve or o.exact_probe or o.exact_coeff_tighten or o.exact_primal_heuristic or o.exact_conflict_clique or o.exact_implied_bounds or o.exact_cover or o.exact_mir or o.exact_rc_fix) and repaired.status == .optimal)
+                if (!recorded and (o.exact_gmi or o.exact_presolve or o.exact_probe or o.exact_coeff_tighten or o.exact_primal_heuristic or o.exact_rins_dins or o.exact_conflict_clique or o.exact_implied_bounds or o.exact_cover or o.exact_mir or o.exact_rc_fix) and repaired.status == .optimal)
                     recorded = try recordContinuousNeighbors(original, repaired.x, x, incumbent);
                 if (!recorded and o.exact_dual_bound and allIntegersFixed(&node.m, rounded)) {
                     if (repaired.status == .infeasible) {

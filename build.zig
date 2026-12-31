@@ -59,4 +59,10 @@ pub fn build(b: *std.Build) void {
     const run_v019 = b.addRunArtifact(v019_bench);
     if (b.args) |args| run_v019.addArgs(args);
     b.step("bench-v019", "Measure v0.1.9 exact rational 0-1 conflict graph, clique cuts, and implied bounds").dependOn(&run_v019.step);
+    const barrier_example = b.addExecutable(.{ .name = "extremum-barrier-lns-example", .root_module = b.createModule(.{ .root_source_file = b.path("examples/barrier_lns.zig"), .target = target, .optimize = optimize, .imports = &.{.{ .name = "extremum", .module = mod }} }) });
+    b.step("example-barrier-lns", "Run a public certified barrier and exact LNS consumer").dependOn(&b.addRunArtifact(barrier_example).step);
+    const v020_bench = b.addExecutable(.{ .name = "extremum-v020-bench", .root_module = b.createModule(.{ .root_source_file = b.path("bench/v020.zig"), .target = target, .optimize = optimize, .imports = &.{.{ .name = "extremum", .module = mod }} }) });
+    const run_v020 = b.addRunArtifact(v020_bench);
+    if (b.args) |args| run_v020.addArgs(args);
+    b.step("bench-v020", "Compare certified barrier, legacy solvers, and exact MILP LNS").dependOn(&run_v020.step);
 }

@@ -590,6 +590,12 @@ pub fn certify(
     return proof;
 }
 
+/// Alias for `certify`: independently verifies a candidate primal point `candidate`
+/// on authoritative `Model` `m` with zero tolerance (both `certificate.Sum` and
+/// checked `i128` / `i256` `Rational` row, bound, and integrality checks) and
+/// `Clock.now` source-immutability guard (`error.SourceMutated`).
+pub const certifyPrimalPoint = certify;
+
 const VarInfo = struct {
     up_locks: usize = 0,
     down_locks: usize = 0,
