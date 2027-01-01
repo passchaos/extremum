@@ -1,4 +1,4 @@
-# extremum 0.2.2
+# extremum 0.2.3
 
 **MILP safety erratum:** do not rely on v0.1.0 (`6fa047f`) MILP results.
 Independent adversarial review found an invalid cover cut from rounded sums,
@@ -601,6 +601,77 @@ canonical digests across Debug, ReleaseSafe, and ReleaseFast.
 See [`docs/crossover_sparse_opt.md`](docs/crossover_sparse_opt.md) and
 [`bench/V022_VERIFICATION.md`](bench/V022_VERIFICATION.md).
 
+## Certified sparse Dual Simplex (BFRT+DSE) & opt-in MILP warm re-optimization (v0.2.3)
+
+Adds the core LP/MILP re-optimization engine directly in pure zero-dependency Zig
+while keeping `src/certificate.zig` strictly untouched (`329` lines), `.dependencies = .{}`,
+zero C/FFI, and default `milp.Options{}` unchanged:
+
+- **Certified Sparse Dual Simplex with BFRT & Dual Steepest-Edge (`extremum.dual_simplex`,
+  `dual_simplex.solveLp`, `dual_simplex.reoptimizeFromBasis`,
+  `dual_simplex.reoptimizeWithAddedBoundsAndCuts`)**:
+  solves general bounded LPs (`l_j <= x_j <= u_j`, free/fixed/ranged rows, degenerate,
+  infeasible, unbounded, primal+dual infeasible) using sparse threshold-Markowitz LU
+  with implicit logicals + product-form sparse eta updates (zero dense $O(m^2)$
+  factor allocation), Harris two-pass + Bound-Flipping Ratio Test (BFRT), Dual
+  Steepest-Edge (DSE) pricing with periodic Bland fallback, sticky per-`Clock.now`
+  `ClockGuard` mutation rejection (`error.SourceMutated`), and `Solution.verify(&m, tol)`
+  authenticating exact canonical equality, untouched `src/certificate.zig` LP
+  verification, and full-rank `BasisCertificate` + `BoundedBasis` (plus exact Farkas /
+  recession ray proofs). Frozen v5 replaces heuristic rank/contraction gates with a
+  **Banach verified inverse** (`rho >= ||I - B_scaled R_scaled||_1`, `rho <= 0.5`),
+  exact 4352-bit residuals, and rigorous worst-case true-dual/reduced-cost intervals.
+  Rank is mathematically proved; optimality checks still use the specified numerical
+  tolerance. Approximate inverse columns are streamed, not stored in a dense matrix.
+- **Opt-In Warm-Start MILP Engine (`milp.Options.use_barrier_crossover_root = false`,
+  `milp.Options.use_sparse_dual_reopt = false`)**:
+  solves the root relaxation with v0.2.2 Barrier+Crossover and re-optimizes B&B child
+  subproblems and post-cut relaxations from the parent `BoundedBasis` via warm sparse
+  Dual Simplex with deterministic fail-closed fallback, preserving all exact-rational
+  cuts, dual bounds, `ClockGuard`, and multi-threaded determinism.
+
+```sh
+$ZIG build example-dual-simplex-warmstart -Doptimize=ReleaseSafe
+$ZIG build bench-v023 -Doptimize=ReleaseFast
+python3 bench/fraction_v023.py --zig "$ZIG"
+```
+
+On paired interleaved ReleaseFast CPU benchmarks (5 repeats, full `certificate.zig` +
+Banach verified inverse and rigorous dual/reduced-cost enclosures on every solve):
+- **Cold Sparse Dual Simplex vs Primal Revised Simplex**: `SmallLP16` **0.63x**
+  *(tiny-model verification overhead)*, `SparseLP64` **1.64x**, `SparseLP128` **5.33x**,
+  `SparseLP256` **15.77x**, and `SparseLP512` **53.19x** (`1715.618 -> 32.256 ms`,
+  `299` pivots, `202` BFRT flips, zero cold fallback).
+- **Warm-Start Re-Optimization (+2 bound tightenings, +2 violated cuts from Crossover
+  basis)**: solves `SparseLP128/256/512` in **5 dual pivots** (`dual_feas = 1`, `p1 = 0`)
+  vs `82/168/338` cold dual pivots (**16.4x–67.6x** fewer pivots) and `129/258/516` cold
+  primal iterations (**5.39x / 16.59x / 57.15x** faster than cold primal; **1.01x /
+  1.04x / 1.08x** end-to-end wall speedup over cold dual, limited by the shared
+  dense canonical certificate and verified-inverse floor).
+- **Opt-In MILP vs Baseline MILP**: small models lose (`RootOnlyMILP6`:
+  `1.663 -> 1.812 ms`, **0.92x**; `TinyMILP8`: `5.409 -> 6.365 ms`, **0.85x**;
+  `SmallMILP16`: `32.560 -> 35.387 ms`, **0.92x**). Sparse wins scale from
+  `SparseMILP80` **1.05x**, `SparseMILP160` **1.44x**, to `SparseMILP256` **2.02x**
+  (`993.192 -> 492.074 ms`, 35 nodes, 39/39 warm dual-feasible, 67 dual pivots).
+
+The new mathematical certificate is not free: relative to archived v4 medians,
+512 cold/warm runs cost about **29%/34%** more and 256 MILP about **9%** more.
+These are honest local CPU fixtures, not industrial-solver superiority claims.
+
+Independent Python `Fraction` verification (`bench/fraction_v023.py`) passes **302**
+cases: 189 cold LPs, 68 warm chains producing 124 bound/cut steps, 24 MILPs with
+brute-force and `1T == 2T` checks, plus **21** explicit algebra attacks/live admissions.
+It reports **0** violations/fallbacks, **2,153/2,153** forgery rejections, exact
+Gaussian-elimination full-rank checks on both bases, numerical KKT checks evaluated
+in exact `Fraction` arithmetic, strict Farkas/ray proofs, and bit-exact identical
+Debug/ReleaseSafe/ReleaseFast records. The 18 forged algebra witnesses separately
+prove exact singular rank or true rational dual-sign violations and require the
+stronger verifier to reject; they are not misreported as successful cold solves.
+Full fresh-cache qualification passes **281/281** tests in all three modes (0 leaks),
+**12/12** ReleaseSafe examples, and the static ReleaseSafe CLI.
+See [`docs/dual_simplex_warmstart.md`](docs/dual_simplex_warmstart.md) and
+[`bench/V023_VERIFICATION.md`](bench/V023_VERIFICATION.md).
+
 ## Modules and implemented algorithms
 
 | Module | Implementation |
@@ -620,6 +691,7 @@ See [`docs/crossover_sparse_opt.md`](docs/crossover_sparse_opt.md) and
 | `sparse_ldl.zig` | Deterministic quotient-graph AMD + iterative `etree` postordering, precomputed CSR row-wise reach, fundamental supernode detection, and allocation-free supernodal-fused regularized sparse $LDL^T$ factorization and zero-copy iterative refinement |
 | `barrier.zig` | Mehrotra/Nesterov–Todd & Homogeneous Self-Dual (HSD) LP/QP/SOC/rotated-SOC solver with sparse AMD/$LDL^T$ KKT; original-coordinate `BarrierCertificate`, zero-tolerance `InfeasibilityCertificate` (Farkas) and `UnboundednessCertificate` (recession + witness); `solveLpWithCrossover` convenience wrapper |
 | `crossover.zig` | Certified primal-dual interior-point-to-simplex LP crossover (`crossoverFromBarrier`, `crossoverFromPoint`, `solveLpWithCrossover`): sparse threshold-Markowitz LU (zero $O(m^2)$ dense buffers), primal/dual superbasic push, sparse revised simplex cleanup, full-rank `BasisCertificate`, and exact untouched `certificate.zig` LP proof verification |
+| `dual_simplex.zig` | Certified sparse revised Dual Simplex (`solveLp`, `reoptimizeFromBasis`, `reoptimizeWithAddedBoundsAndCuts`) with Harris two-pass Bound-Flipping Ratio Test (BFRT), Dual Steepest-Edge (DSE) pricing + periodic Bland fallback, sparse threshold-Markowitz LU + product-form sparse eta updates (zero $O(m^2)$ dense factor storage), full-rank `BasisCertificate` + `BoundedBasis`, exact Farkas / ray witnesses, and untouched `certificate.zig` authentication |
 | `certificate.zig` | Standalone LP numerical verification and allocation-free checked i128 rational Farkas, optimality, and primal-ray proof verification |
 | `rational_basis.zig` | Standalone checked-i128 dense/CSR reduced structural-basis recovery, owned projections, exact identity replay and outward binary64 enclosure |
 | `exact_gmi.zig` | Opt-in source-bound root & bounded-subtree exact GMI compiler, multi-round cut loop, exact primitive stored rows, full proof replay, atomic batch admission |

@@ -1,5 +1,5 @@
 //! Pure Zig 0.16 mathematical programming module, zero external dependencies.
-pub const version = "0.2.2";
+pub const version = "0.2.3";
 pub const sparse = @import("sparse.zig");
 pub const sparse_ldl = @import("sparse_ldl.zig");
 pub const certificate = @import("certificate.zig");
@@ -35,6 +35,7 @@ pub const curvature = @import("curvature.zig");
 pub const qp = @import("qp.zig");
 pub const barrier = @import("barrier.zig");
 pub const crossover = @import("crossover.zig");
+pub const dual_simplex = @import("dual_simplex.zig");
 pub const mps = @import("mps.zig");
 pub const Model = model.Model;
 test {
@@ -54,4 +55,5 @@ test {
     _ = @import("sparse_ldl_test.zig");
     _ = @import("barrier_test.zig");
     _ = @import("crossover_test.zig");
+    _ = @import("dual_simplex_test.zig");
 }

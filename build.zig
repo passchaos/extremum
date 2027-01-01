@@ -77,4 +77,10 @@ pub fn build(b: *std.Build) void {
     const run_v022 = b.addRunArtifact(v022_bench);
     if (b.args) |args| run_v022.addArgs(args);
     b.step("bench-v022", "Measure v0.2.2 supernodal sparse LDL^T and barrier+crossover vs standalone simplex").dependOn(&run_v022.step);
+    const dual_ws_example = b.addExecutable(.{ .name = "extremum-dual-simplex-warmstart-example", .root_module = b.createModule(.{ .root_source_file = b.path("examples/dual_simplex_warmstart.zig"), .target = target, .optimize = optimize, .imports = &.{.{ .name = "extremum", .module = mod }} }) });
+    b.step("example-dual-simplex-warmstart", "Run a public certified sparse dual simplex warm-start and MILP consumer").dependOn(&b.addRunArtifact(dual_ws_example).step);
+    const v023_bench = b.addExecutable(.{ .name = "extremum-v023-bench", .root_module = b.createModule(.{ .root_source_file = b.path("bench/v023.zig"), .target = target, .optimize = optimize, .imports = &.{.{ .name = "extremum", .module = mod }} }) });
+    const run_v023 = b.addRunArtifact(v023_bench);
+    if (b.args) |args| run_v023.addArgs(args);
+    b.step("bench-v023", "Measure v0.2.3 sparse dual simplex cold/warm reoptimization and opt-in MILP").dependOn(&run_v023.step);
 }

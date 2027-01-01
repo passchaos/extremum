@@ -17,6 +17,8 @@ const exact_rc_fix = @import("exact_rc_fix.zig");
 const exact_gmi = @import("exact_gmi.zig");
 const rational_dual = @import("rational_dual.zig");
 const rational_presolve = @import("rational_presolve.zig");
+const crossover = @import("crossover.zig");
+const dual_simplex = @import("dual_simplex.zig");
 const Allocator = std.mem.Allocator;
 pub const BranchingRule = enum { most_fractional, pseudocost, reliability };
 pub const Options = struct {
@@ -66,6 +68,11 @@ pub const Options = struct {
     exact_gmi_options: exact_gmi.Options = .{},
     exact_dual_bound: bool = false,
     exact_dual_options: rational_dual.Options = .{},
+    /// Opt-in sparse dual simplex warm-start re-optimization for B&B child subproblems
+    /// and post-cut relaxations (default false; preserves 100% legacy behavior when off).
+    use_sparse_dual_reopt: bool = false,
+    /// Opt-in interior-point barrier + certified crossover root LP engine (default false).
+    use_barrier_crossover_root: bool = false,
 };
 pub const Status = enum { optimal, infeasible, unbounded, node_limit };
 pub const Solution = struct {
@@ -87,6 +94,8 @@ pub const Solution = struct {
     exact_rc_fix_stats: exact_rc_fix.Stats = .{},
     exact_gmi_stats: exact_gmi.Stats = .{},
     exact_dual_stats: rational_dual.Stats = .{},
+    dual_reopt_stats: dual_simplex.Stats = .{},
+    barrier_root_stats: crossover.Stats = .{},
     pub fn deinit(s: *Solution) void {
         s.allocator.free(s.x);
         s.* = undefined;
@@ -150,6 +159,107 @@ fn solveRelaxationEx(m: *const model.Model, options: simplex.Options, basis: ?*c
         fallback.algorithm = .dictionary;
         return m.solveLp(fallback);
     };
+}
+const RelaxResult = struct {
+    lp: model.LpSolution,
+    dual_basis: ?dual_simplex.BoundedBasis = null,
+    fn deinit(r: *RelaxResult) void {
+        r.lp.deinit();
+        if (r.dual_basis) |*db| db.deinit();
+    }
+};
+fn solveRootRelaxation(
+    m: *const model.Model,
+    lp_options: simplex.Options,
+    o: Options,
+    barrier_root_stats: *crossover.Stats,
+    dual_reopt_stats: *dual_simplex.Stats,
+) !RelaxResult {
+    const g = m.allocator;
+    if (o.use_barrier_crossover_root) {
+        const cx_tol = @max(lp_options.tolerance, 1e-8);
+        if (crossover.solveLpWithCrossover(
+            g,
+            m,
+            .{ .tolerance = cx_tol, .kkt_solver = .sparse_ldl, .hsd = .auto },
+            .{ .tolerance = cx_tol },
+            null,
+            barrier_root_stats,
+        )) |cx_val| {
+            var cx = cx_val;
+            var cx_alive = true;
+            errdefer if (cx_alive) cx.deinit();
+            if (cx.status == .optimal or cx.status == .infeasible or cx.status == .unbounded) {
+                var db: ?dual_simplex.BoundedBasis = null;
+                errdefer if (db) |*b| b.deinit();
+                if (cx.status == .optimal and o.use_sparse_dual_reopt) {
+                    db = dual_simplex.boundedBasisFromCrossover(g, &cx) catch |err| blk: {
+                        if (err == error.OutOfMemory) return err;
+                        break :blk null;
+                    };
+                }
+                const lp = cx.lp;
+                if (cx.basis_certificate) |*bc| bc.deinit();
+                cx_alive = false;
+                return .{ .lp = lp, .dual_basis = db };
+            }
+            cx.deinit();
+            cx_alive = false;
+        } else |err| {
+            if (err == error.OutOfMemory or err == error.SourceMutated) return err;
+        }
+        return .{ .lp = try solveRelaxation(m, lp_options, null), .dual_basis = null };
+    }
+    if (o.use_sparse_dual_reopt) {
+        const ds_tol = @min(1e-8, @max(lp_options.tolerance, 1e-11));
+        if (dual_simplex.solveLp(g, m, .{ .tolerance = ds_tol, .dual_tolerance = ds_tol }, dual_reopt_stats)) |ds_val| {
+            var ds = ds_val;
+            if (ds.status == .optimal or ds.status == .infeasible or ds.status == .unbounded) {
+                const lp = ds.lp;
+                const db = ds.bounded_basis;
+                if (ds.basis_certificate) |*bc| bc.deinit();
+                return .{ .lp = lp, .dual_basis = db };
+            }
+            ds.deinit();
+        } else |err| {
+            if (err == error.OutOfMemory or err == error.SourceMutated) return err;
+        }
+        return .{ .lp = try solveRelaxation(m, lp_options, null), .dual_basis = null };
+    }
+    return .{ .lp = try solveRelaxation(m, lp_options, null), .dual_basis = null };
+}
+fn solveNodeRelaxation(
+    m: *const model.Model,
+    lp_options: simplex.Options,
+    parent_basis: ?*const simplex.Basis,
+    parent_dual_basis: ?*const dual_simplex.BoundedBasis,
+    use_sparse_dual: bool,
+    warm_drift_retry: bool,
+    dual_reopt_stats: *dual_simplex.Stats,
+) !RelaxResult {
+    if (use_sparse_dual) {
+        const g = m.allocator;
+        const ds_tol = @min(1e-8, @max(lp_options.tolerance, 1e-11));
+        const ds_opts = dual_simplex.Options{ .tolerance = ds_tol, .dual_tolerance = ds_tol };
+        const res = if (parent_dual_basis) |pdb|
+            dual_simplex.reoptimizeFromBasis(g, m, .{ .bounded_basis = pdb }, ds_opts, dual_reopt_stats)
+        else
+            dual_simplex.solveLp(g, m, ds_opts, dual_reopt_stats);
+        if (res) |ds_val| {
+            var ds = ds_val;
+            if (ds.status == .optimal or ds.status == .infeasible or ds.status == .unbounded) {
+                const lp = ds.lp;
+                const db = ds.bounded_basis;
+                if (ds.basis_certificate) |*bc| bc.deinit();
+                return .{ .lp = lp, .dual_basis = db };
+            }
+            ds.deinit();
+        } else |err| {
+            if (err == error.OutOfMemory or err == error.SourceMutated) return err;
+        }
+        return .{ .lp = try solveRelaxationEx(m, lp_options, parent_basis, true), .dual_basis = null };
+    }
+    return .{ .lp = try solveRelaxationEx(m, lp_options, parent_basis, warm_drift_retry), .dual_basis = null };
 }
 fn closesGap(lower: f64, upper: f64, tolerance: f64) bool {
     if (!std.math.isFinite(lower) or !std.math.isFinite(upper)) return false;
@@ -436,6 +546,7 @@ fn mixedCuts(m: *model.Model, lp: *const model.LpSolution, limit: usize) !usize 
 const Node = struct {
     m: model.Model,
     lp: ?model.LpSolution,
+    dual_basis: ?dual_simplex.BoundedBasis = null,
     lower_bound: f64,
     relax_tolerance: f64,
     rc_cutoff_cap: f64 = model.inf,
@@ -443,6 +554,7 @@ const Node = struct {
     serial: usize,
     fn deinit(n: *Node) void {
         if (n.lp) |*l| l.deinit();
+        if (n.dual_basis) |*db| db.deinit();
         n.m.deinit();
     }
 };
@@ -452,15 +564,29 @@ inline fn effectiveNodeBound(n: *const Node) f64 {
 const Job = struct {
     m: *const model.Model,
     basis: ?*const simplex.Basis,
+    dual_basis: ?*const dual_simplex.BoundedBasis = null,
+    use_sparse_dual: bool = false,
     tolerance: f64,
     warm_drift_retry: bool = false,
     result: ?model.LpSolution = null,
+    result_dual_basis: ?dual_simplex.BoundedBasis = null,
+    dual_stats: dual_simplex.Stats = .{},
     err: ?anyerror = null,
     fn run(j: *Job) void {
-        j.result = solveRelaxationEx(j.m, .{ .tolerance = j.tolerance }, j.basis, j.warm_drift_retry) catch |err| {
+        const res = solveNodeRelaxation(
+            j.m,
+            .{ .tolerance = j.tolerance },
+            j.basis,
+            j.dual_basis,
+            j.use_sparse_dual,
+            j.warm_drift_retry,
+            &j.dual_stats,
+        ) catch |err| {
             j.err = err;
             return;
         };
+        j.result = res.lp;
+        j.result_dual_basis = res.dual_basis;
     }
 };
 fn children(
@@ -469,6 +595,7 @@ fn children(
     o: Options,
     serial: usize,
     dual_stats: *rational_dual.Stats,
+    dual_reopt_stats: *dual_simplex.Stats,
     conflict_graph: ?*const exact_conflict.ConflictGraph,
     conflict_stats: *exact_conflict.Stats,
     implied_table: ?*const exact_implied_bounds.ImpliedBoundTable,
@@ -502,8 +629,12 @@ fn children(
     }
 
     const basis = if (parent_lp.proof.basis) |*b| b else null;
-    const wdr = o.exact_mir or o.exact_rc_fix or o.exact_coeff_tighten or o.exact_primal_heuristic or o.exact_rins_dins or o.exact_conflict_clique or o.exact_implied_bounds;
-    var jobs = [_]Job{ .{ .m = &left, .basis = basis, .tolerance = parent.relax_tolerance, .warm_drift_retry = wdr }, .{ .m = &right, .basis = basis, .tolerance = parent.relax_tolerance, .warm_drift_retry = wdr } };
+    const p_dual_basis: ?*const dual_simplex.BoundedBasis = if (parent.dual_basis) |*db| db else null;
+    const wdr = o.exact_mir or o.exact_rc_fix or o.exact_coeff_tighten or o.exact_primal_heuristic or o.exact_rins_dins or o.exact_conflict_clique or o.exact_implied_bounds or o.use_sparse_dual_reopt or o.use_barrier_crossover_root;
+    var jobs = [_]Job{
+        .{ .m = &left, .basis = basis, .dual_basis = p_dual_basis, .use_sparse_dual = o.use_sparse_dual_reopt, .tolerance = parent.relax_tolerance, .warm_drift_retry = wdr },
+        .{ .m = &right, .basis = basis, .dual_basis = p_dual_basis, .use_sparse_dual = o.use_sparse_dual_reopt, .tolerance = parent.relax_tolerance, .warm_drift_retry = wdr },
+    };
     if (!left_pruned and !right_pruned) {
         if (o.threads > 1) {
             const thread = try std.Thread.spawn(.{}, Job.run, .{&jobs[0]});
@@ -518,15 +649,20 @@ fn children(
     } else if (!right_pruned) {
         Job.run(&jobs[1]);
     }
-    errdefer for (&jobs) |*j| if (j.result) |*r| {
-        r.deinit();
+    errdefer for (&jobs) |*j| {
+        if (j.result) |*r| r.deinit();
+        if (j.result_dual_basis) |*db| db.deinit();
     };
+    if (o.use_sparse_dual_reopt) {
+        dual_simplex.mergeStats(dual_reopt_stats, jobs[0].dual_stats);
+        dual_simplex.mergeStats(dual_reopt_stats, jobs[1].dual_stats);
+    }
     for (jobs) |j| if (j.err) |err| return err;
     const left_bound = if (left_pruned) model.inf else try relaxationBoundForNode(&left, &jobs[0].result.?, o, dual_stats);
     const right_bound = if (right_pruned) model.inf else try relaxationBoundForNode(&right, &jobs[1].result.?, o, dual_stats);
     return .{
-        .{ .m = left, .lp = if (left_pruned) null else jobs[0].result.?, .lower_bound = left_bound, .relax_tolerance = parent.relax_tolerance, .rc_cutoff_cap = parent.rc_cutoff_cap, .depth = parent.depth + 1, .serial = serial },
-        .{ .m = right, .lp = if (right_pruned) null else jobs[1].result.?, .lower_bound = right_bound, .relax_tolerance = parent.relax_tolerance, .rc_cutoff_cap = parent.rc_cutoff_cap, .depth = parent.depth + 1, .serial = serial + 1 },
+        .{ .m = left, .lp = if (left_pruned) null else jobs[0].result.?, .dual_basis = if (left_pruned) null else jobs[0].result_dual_basis, .lower_bound = left_bound, .relax_tolerance = parent.relax_tolerance, .rc_cutoff_cap = parent.rc_cutoff_cap, .depth = parent.depth + 1, .serial = serial },
+        .{ .m = right, .lp = if (right_pruned) null else jobs[1].result.?, .dual_basis = if (right_pruned) null else jobs[1].result_dual_basis, .lower_bound = right_bound, .relax_tolerance = parent.relax_tolerance, .rc_cutoff_cap = parent.rc_cutoff_cap, .depth = parent.depth + 1, .serial = serial + 1 },
     };
 }
 // Timing callbacks are caller code. Keep the complete opt-in solve on an owned,
@@ -613,6 +749,8 @@ fn solveInternal(original: *const model.Model, o: Options) !Solution {
     var rc_fix_stats = exact_rc_fix.Stats{};
     var exact_stats = exact_gmi.Stats{};
     var dual_stats = rational_dual.Stats{};
+    var dual_reopt_stats = dual_simplex.Stats{};
+    var barrier_root_stats = crossover.Stats{};
     const gmi_start = if (o.exact_gmi) gmiClockNow(o.exact_gmi_options) else 0;
     const mir_start = if (o.exact_mir) mirClockNow(o.exact_mir_options) else 0;
     const rc_fix_start = if (o.exact_rc_fix) rcFixClockNow(o.exact_rc_fix_options) else 0;
@@ -763,15 +901,21 @@ fn solveInternal(original: *const model.Model, o: Options) !Solution {
         }
         cuts = if (o.cuts) try coverCuts(&root) else 0;
         const lp_options = relaxationOptions(original, if (o.cuts) .dictionary else .revised);
-        var relax = try solveRelaxation(&root, lp_options, null);
+        const root_res = try solveRootRelaxation(&root, lp_options, o, &barrier_root_stats, &dual_reopt_stats);
+        var relax = root_res.lp;
+        var root_dual_basis = root_res.dual_basis;
         errdefer relax.deinit();
+        errdefer if (root_dual_basis) |*db| db.deinit();
         if (o.cuts) for (0..o.cut_rounds) |_| {
             const added = try mixedCuts(&root, &relax, 8);
             if (added == 0) break;
             cuts += added;
-            const fresh = try solveRelaxation(&root, lp_options, null);
+            const rdb_ptr: ?*const dual_simplex.BoundedBasis = if (root_dual_basis) |*db| db else null;
+            const fresh = try solveNodeRelaxation(&root, lp_options, null, rdb_ptr, o.use_sparse_dual_reopt, true, &dual_reopt_stats);
             relax.deinit();
-            relax = fresh;
+            if (root_dual_basis) |*db| db.deinit();
+            relax = fresh.lp;
+            root_dual_basis = fresh.dual_basis;
         };
         if (o.exact_implied_bounds and o.exact_implied_bounds_max_rounds > 0 and implied_table_owned != null) {
             for (0..o.exact_implied_bounds_max_rounds) |round| {
@@ -790,9 +934,12 @@ fn solveInternal(original: *const model.Model, o: Options) !Solution {
                 const added = try exact_implied_bounds.separateWithTable(&root, &implied_table_owned.?, &relax, limit, o.exact_implied_bounds_options, &implied_bounds_stats);
                 if (added == 0) break;
                 cuts += added;
-                const fresh = try solveRelaxation(&root, lp_options, null);
+                const rdb_ptr: ?*const dual_simplex.BoundedBasis = if (root_dual_basis) |*db| db else null;
+                const fresh = try solveNodeRelaxation(&root, lp_options, null, rdb_ptr, o.use_sparse_dual_reopt, true, &dual_reopt_stats);
                 relax.deinit();
-                relax = fresh;
+                if (root_dual_basis) |*db| db.deinit();
+                relax = fresh.lp;
+                root_dual_basis = fresh.dual_basis;
             }
         }
         if (o.exact_conflict_clique and o.exact_conflict_max_rounds > 0 and conflict_graph_owned != null) {
@@ -812,9 +959,12 @@ fn solveInternal(original: *const model.Model, o: Options) !Solution {
                 const added = try exact_conflict.separateWithGraph(&root, &conflict_graph_owned.?, &relax, limit, o.exact_conflict_options, &conflict_stats);
                 if (added == 0) break;
                 cuts += added;
-                const fresh = try solveRelaxation(&root, lp_options, null);
+                const rdb_ptr: ?*const dual_simplex.BoundedBasis = if (root_dual_basis) |*db| db else null;
+                const fresh = try solveNodeRelaxation(&root, lp_options, null, rdb_ptr, o.use_sparse_dual_reopt, true, &dual_reopt_stats);
                 relax.deinit();
-                relax = fresh;
+                if (root_dual_basis) |*db| db.deinit();
+                relax = fresh.lp;
+                root_dual_basis = fresh.dual_basis;
             }
         }
         if (o.exact_cover and o.exact_cover_max_rounds > 0) {
@@ -841,9 +991,12 @@ fn solveInternal(original: *const model.Model, o: Options) !Solution {
                 const added = try exact_cover.separate(&root, &relax, limit, o.exact_cover_options, &cover_stats);
                 if (added == 0) break;
                 cuts += added;
-                const fresh = try solveRelaxation(&root, lp_options, null);
+                const rdb_ptr: ?*const dual_simplex.BoundedBasis = if (root_dual_basis) |*db| db else null;
+                const fresh = try solveNodeRelaxation(&root, lp_options, null, rdb_ptr, o.use_sparse_dual_reopt, true, &dual_reopt_stats);
                 relax.deinit();
-                relax = fresh;
+                if (root_dual_basis) |*db| db.deinit();
+                relax = fresh.lp;
+                root_dual_basis = fresh.dual_basis;
             }
         }
         if (o.exact_mir and o.exact_mir_max_rounds > 0) {
@@ -869,9 +1022,12 @@ fn solveInternal(original: *const model.Model, o: Options) !Solution {
                 const added = try exact_mir.separate(&root, &relax, limit, o.exact_mir_options, &mir_stats);
                 if (added == 0) break;
                 cuts += added;
-                const fresh = try solveRelaxation(&root, lp_options, null);
+                const rdb_ptr: ?*const dual_simplex.BoundedBasis = if (root_dual_basis) |*db| db else null;
+                const fresh = try solveNodeRelaxation(&root, lp_options, null, rdb_ptr, o.use_sparse_dual_reopt, true, &dual_reopt_stats);
                 relax.deinit();
-                relax = fresh;
+                if (root_dual_basis) |*db| db.deinit();
+                relax = fresh.lp;
+                root_dual_basis = fresh.dual_basis;
             }
         }
         if (o.exact_gmi and o.exact_gmi_max_rounds > 0) {
@@ -897,16 +1053,19 @@ fn solveInternal(original: *const model.Model, o: Options) !Solution {
                 const added = try exact_gmi.separate(&root, &relax, limit, o.exact_gmi_options, &exact_stats);
                 if (added == 0) break;
                 cuts += added;
-                const fresh = try solveRelaxation(&root, lp_options, null);
+                const rdb_ptr: ?*const dual_simplex.BoundedBasis = if (root_dual_basis) |*db| db else null;
+                const fresh = try solveNodeRelaxation(&root, lp_options, null, rdb_ptr, o.use_sparse_dual_reopt, true, &dual_reopt_stats);
                 relax.deinit();
-                relax = fresh;
+                if (root_dual_basis) |*db| db.deinit();
+                relax = fresh.lp;
+                root_dual_basis = fresh.dual_basis;
             }
         }
         if (o.exact_rins_dins and relax.status == .optimal) {
             root_lp_x_owned = try g.dupe(f64, relax.x);
         }
         const root_bound = try relaxationBoundForNode(&root, &relax, o, &dual_stats);
-        try queue.append(g, .{ .m = root, .lp = relax, .lower_bound = root_bound, .relax_tolerance = lp_options.tolerance, .depth = 0, .serial = 0 });
+        try queue.append(g, .{ .m = root, .lp = relax, .dual_basis = root_dual_basis, .lower_bound = root_bound, .relax_tolerance = lp_options.tolerance, .depth = 0, .serial = 0 });
     }
     var incumbent = model.inf;
     var nodes: usize = 1;
@@ -948,7 +1107,7 @@ fn solveInternal(original: *const model.Model, o: Options) !Solution {
     };
     const cg_ptr: ?*const exact_conflict.ConflictGraph = if (conflict_graph_owned) |*cg| cg else null;
     const ib_ptr: ?*const exact_implied_bounds.ImpliedBoundTable = if (implied_table_owned) |*tbl| tbl else null;
-    var result = try search(original, rc_base, o, g, &queue, x, &incumbent, &bound, &nodes, &serial, &bstate, &cuts, cg_ptr, &conflict_stats, ib_ptr, &implied_bounds_stats, &heuristic_stats, &lns_stats, root_lp_x_owned, &mir_stats, &rc_fix_stats, &exact_stats, &dual_stats);
+    var result = try search(original, rc_base, o, g, &queue, x, &incumbent, &bound, &nodes, &serial, &bstate, &cuts, cg_ptr, &conflict_stats, ib_ptr, &implied_bounds_stats, &heuristic_stats, &lns_stats, root_lp_x_owned, &mir_stats, &rc_fix_stats, &exact_stats, &dual_stats, &dual_reopt_stats);
     result.exact_presolve_stats = presolve_stats;
     result.exact_coeff_tighten_stats = coeff_tighten_stats;
     result.exact_conflict_stats = conflict_stats;
@@ -960,6 +1119,8 @@ fn solveInternal(original: *const model.Model, o: Options) !Solution {
     result.exact_rc_fix_stats = rc_fix_stats;
     result.exact_gmi_stats = exact_stats;
     result.exact_dual_stats = dual_stats;
+    result.dual_reopt_stats = dual_reopt_stats;
+    result.barrier_root_stats = barrier_root_stats;
     return result;
 }
 fn record(original: *const model.Model, candidate: []const f64, _: f64, x: []f64, incumbent: *f64) bool {
@@ -1067,11 +1228,15 @@ fn pump(node: *const Node, original: *const model.Model, o: Options, x: []f64, i
         }
     }
 }
-fn dive(node: *const Node, original: *const model.Model, o: Options, x: []f64, incumbent: *f64) !void {
+fn dive(node: *const Node, original: *const model.Model, o: Options, x: []f64, incumbent: *f64, dual_reopt_stats: *dual_simplex.Stats) !void {
     var m = try node.m.clone(node.m.allocator);
     defer m.deinit();
-    var lp = try solveRelaxation(&m, .{ .tolerance = node.relax_tolerance }, null);
+    const init_db: ?*const dual_simplex.BoundedBasis = if (node.dual_basis) |*db| db else null;
+    const init_res = try solveNodeRelaxation(&m, .{ .tolerance = node.relax_tolerance }, null, init_db, o.use_sparse_dual_reopt, true, dual_reopt_stats);
+    var lp = init_res.lp;
+    var cur_db = init_res.dual_basis;
     defer lp.deinit();
+    defer if (cur_db) |*db| db.deinit();
     for (0..16) |_| {
         if (lp.status != .optimal) return;
         if (record(original, lp.x, o.tolerance, x, incumbent)) return;
@@ -1090,9 +1255,13 @@ fn dive(node: *const Node, original: *const model.Model, o: Options, x: []f64, i
         const v = &m.variables.items[j];
         if (target < lp.x[j]) v.upper = target else v.lower = target;
         const warm = if (lp.proof.basis) |*b| b else null;
-        const next = try solveRelaxationEx(&m, .{ .tolerance = node.relax_tolerance }, warm, o.exact_mir or o.exact_rc_fix or o.exact_coeff_tighten or o.exact_primal_heuristic or o.exact_rins_dins or o.exact_conflict_clique or o.exact_implied_bounds);
+        const warm_db: ?*const dual_simplex.BoundedBasis = if (cur_db) |*db| db else null;
+        const wdr = o.exact_mir or o.exact_rc_fix or o.exact_coeff_tighten or o.exact_primal_heuristic or o.exact_rins_dins or o.exact_conflict_clique or o.exact_implied_bounds or o.use_sparse_dual_reopt or o.use_barrier_crossover_root;
+        const next = try solveNodeRelaxation(&m, .{ .tolerance = node.relax_tolerance }, warm, warm_db, o.use_sparse_dual_reopt, wdr, dual_reopt_stats);
         lp.deinit();
-        lp = next;
+        if (cur_db) |*db| db.deinit();
+        lp = next.lp;
+        cur_db = next.dual_basis;
     }
 }
 const BranchState = struct {
@@ -1202,7 +1371,7 @@ fn chooseBranchCandidate(node: *const Node, o: Options, bstate: *const BranchSta
     return chosen;
 }
 
-fn search(original: *const model.Model, rc_base: *const model.Model, o: Options, g: Allocator, queue: *std.ArrayList(Node), x: []f64, incumbent: *f64, bound: *f64, nodes: *usize, serial: *usize, bstate: *BranchState, cuts: *usize, conflict_graph: ?*const exact_conflict.ConflictGraph, conflict_stats: *exact_conflict.Stats, implied_table: ?*const exact_implied_bounds.ImpliedBoundTable, implied_stats: *exact_implied_bounds.Stats, heuristic_stats: *exact_heuristic.Stats, lns_stats: *exact_lns.Stats, root_lp_x: ?[]const f64, mir_stats: *exact_mir.Stats, rc_fix_stats: *exact_rc_fix.Stats, exact_stats: *exact_gmi.Stats, dual_stats: *rational_dual.Stats) !Solution {
+fn search(original: *const model.Model, rc_base: *const model.Model, o: Options, g: Allocator, queue: *std.ArrayList(Node), x: []f64, incumbent: *f64, bound: *f64, nodes: *usize, serial: *usize, bstate: *BranchState, cuts: *usize, conflict_graph: ?*const exact_conflict.ConflictGraph, conflict_stats: *exact_conflict.Stats, implied_table: ?*const exact_implied_bounds.ImpliedBoundTable, implied_stats: *exact_implied_bounds.Stats, heuristic_stats: *exact_heuristic.Stats, lns_stats: *exact_lns.Stats, root_lp_x: ?[]const f64, mir_stats: *exact_mir.Stats, rc_fix_stats: *exact_rc_fix.Stats, exact_stats: *exact_gmi.Stats, dual_stats: *rational_dual.Stats, dual_reopt_stats: *dual_simplex.Stats) !Solution {
     var status: Status = .optimal;
     while (queue.items.len > 0) {
         var best: usize = 0;
@@ -1244,9 +1413,12 @@ fn search(original: *const model.Model, rc_base: *const model.Model, o: Options,
                     if (added == 0) break;
                     mir_stats.node_admitted += added;
                     cuts.* += added;
-                    const fresh = try solveRelaxation(&node.m, .{ .tolerance = node.relax_tolerance }, null);
+                    const ndb: ?*const dual_simplex.BoundedBasis = if (node.dual_basis) |*db| db else null;
+                    const fresh = try solveNodeRelaxation(&node.m, .{ .tolerance = node.relax_tolerance }, null, ndb, o.use_sparse_dual_reopt, true, dual_reopt_stats);
                     node.lp.?.deinit();
-                    node.lp = fresh;
+                    if (node.dual_basis) |*db| db.deinit();
+                    node.lp = fresh.lp;
+                    node.dual_basis = fresh.dual_basis;
                     nodes.* += 1;
                     if (node.lp.?.status == .infeasible) {
                         _ = try relaxationBoundForNode(&node.m, &node.lp.?, o, dual_stats);
@@ -1293,9 +1465,12 @@ fn search(original: *const model.Model, rc_base: *const model.Model, o: Options,
                     if (added == 0) break;
                     exact_stats.node_admitted += added;
                     cuts.* += added;
-                    const fresh = try solveRelaxation(&node.m, .{ .tolerance = node.relax_tolerance }, null);
+                    const ndb: ?*const dual_simplex.BoundedBasis = if (node.dual_basis) |*db| db else null;
+                    const fresh = try solveNodeRelaxation(&node.m, .{ .tolerance = node.relax_tolerance }, null, ndb, o.use_sparse_dual_reopt, true, dual_reopt_stats);
                     node.lp.?.deinit();
-                    node.lp = fresh;
+                    if (node.dual_basis) |*db| db.deinit();
+                    node.lp = fresh.lp;
+                    node.dual_basis = fresh.dual_basis;
                     nodes.* += 1;
                     if (node.lp.?.status == .infeasible) {
                         _ = try relaxationBoundForNode(&node.m, &node.lp.?, o, dual_stats);
@@ -1376,7 +1551,7 @@ fn search(original: *const model.Model, rc_base: *const model.Model, o: Options,
             }
             if (node.depth == 0 and incumbent.* == model.inf) {
                 try pump(&node, original, o, x, incumbent);
-                try dive(&node, original, o, x, incumbent);
+                try dive(&node, original, o, x, incumbent, dual_reopt_stats);
                 // If `exact_rins_dins` is enabled without `exact_primal_heuristic` and root still lacks an incumbent,
                 // run one lightweight exact repair dive to seed an initial certified incumbent for RINS/DINS!
                 if (o.exact_rins_dins and incumbent.* == model.inf) {
@@ -1464,9 +1639,12 @@ fn search(original: *const model.Model, rc_base: *const model.Model, o: Options,
                                 v.upper = thi;
                             }
                             const basis = if (node.lp.?.proof.basis) |*b| b else null;
-                            const fresh = try solveRelaxationEx(&node.m, .{ .tolerance = node.relax_tolerance }, basis, true);
+                            const ndb: ?*const dual_simplex.BoundedBasis = if (node.dual_basis) |*db| db else null;
+                            const fresh = try solveNodeRelaxation(&node.m, .{ .tolerance = node.relax_tolerance }, basis, ndb, o.use_sparse_dual_reopt, true, dual_reopt_stats);
                             node.lp.?.deinit();
-                            node.lp = fresh;
+                            if (node.dual_basis) |*db| db.deinit();
+                            node.lp = fresh.lp;
+                            node.dual_basis = fresh.dual_basis;
                             nodes.* += 1;
                             if (node.lp.?.status == .infeasible) {
                                 _ = try relaxationBoundForNode(&node.m, &node.lp.?, o, dual_stats);
@@ -1504,7 +1682,7 @@ fn search(original: *const model.Model, rc_base: *const model.Model, o: Options,
                 var recorded = repaired.status == .optimal and record(original, repaired.x, o.tolerance, x, incumbent);
                 // Keep exact-disabled behavior byte-for-byte unchanged. This is
                 // an opt-in incumbent heuristic, not a weaker numerical gate.
-                if (!recorded and (o.exact_gmi or o.exact_presolve or o.exact_probe or o.exact_coeff_tighten or o.exact_primal_heuristic or o.exact_rins_dins or o.exact_conflict_clique or o.exact_implied_bounds or o.exact_cover or o.exact_mir or o.exact_rc_fix) and repaired.status == .optimal)
+                if (!recorded and (o.exact_gmi or o.exact_presolve or o.exact_probe or o.exact_coeff_tighten or o.exact_primal_heuristic or o.exact_rins_dins or o.exact_conflict_clique or o.exact_implied_bounds or o.exact_cover or o.exact_mir or o.exact_rc_fix or o.use_sparse_dual_reopt or o.use_barrier_crossover_root) and repaired.status == .optimal)
                     recorded = try recordContinuousNeighbors(original, repaired.x, x, incumbent);
                 if (!recorded and o.exact_dual_bound and allIntegersFixed(&node.m, rounded)) {
                     if (repaired.status == .infeasible) {
@@ -1556,7 +1734,7 @@ fn search(original: *const model.Model, rc_base: *const model.Model, o: Options,
             bound.* = @min(bound.*, effectiveNodeBound(&node));
             break;
         }
-        var pair = try children(&node, chosen.?, o, serial.*, dual_stats, conflict_graph, conflict_stats, implied_table, implied_stats);
+        var pair = try children(&node, chosen.?, o, serial.*, dual_stats, dual_reopt_stats, conflict_graph, conflict_stats, implied_table, implied_stats);
         var owned = true;
         defer if (owned) for (&pair) |*n| n.deinit();
         nodes.* += 2;
@@ -1574,7 +1752,7 @@ fn search(original: *const model.Model, rc_base: *const model.Model, o: Options,
                     candidates += 1;
                     var trial: [2]Node = undefined;
                     if (!same) {
-                        trial = try children(&node, j, o, serial.*, dual_stats, conflict_graph, conflict_stats, implied_table, implied_stats);
+                        trial = try children(&node, j, o, serial.*, dual_stats, dual_reopt_stats, conflict_graph, conflict_stats, implied_table, implied_stats);
                         nodes.* += 2;
                         serial.* += 2;
                     }
@@ -1636,7 +1814,7 @@ fn search(original: *const model.Model, rc_base: *const model.Model, o: Options,
                             const j = next_j orelse break;
                             tried[j] = true;
                             probes += 1;
-                            var trial = try children(&node, j, o, serial.*, dual_stats, conflict_graph, conflict_stats, implied_table, implied_stats);
+                            var trial = try children(&node, j, o, serial.*, dual_stats, dual_reopt_stats, conflict_graph, conflict_stats, implied_table, implied_stats);
                             nodes.* += 2;
                             serial.* += 2;
                             const prod_score = bstate.observePair(j, node.lp.?.x[j], parent_obj, &trial);
