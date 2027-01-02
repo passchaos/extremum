@@ -36,6 +36,8 @@ const cert = @import("certificate.zig");
 const rb = @import("rational_basis.zig");
 const eh = @import("exact_heuristic.zig");
 const milp = @import("milp.zig");
+const clock_guard = @import("clock_guard.zig");
+const GuardedClock = clock_guard.GuardedClock;
 const Allocator = std.mem.Allocator;
 
 pub const R = rb.Rational;
@@ -116,17 +118,22 @@ fn stamp(o: Options) i128 {
 }
 
 fn elapsed(o: Options, start: i128) u64 {
-    const sub = @subWithOverflow(stamp(o), start);
-    if (sub[1] != 0) return 0;
-    const d = sub[0];
-    return if (d > 0) @intCast(@min(d, std.math.maxInt(u64))) else 0;
+    return clock_guard.elapsedNs(stamp(o), start);
+}
+
+fn upstreamLatch(maybe_clock: ?Clock) ?*clock_guard.ObserverLatch {
+    const c = maybe_clock orelse return null;
+    if (c.now == ClockGuard.now) {
+        const guard: *ClockGuard = @ptrCast(@alignCast(c.context));
+        const inner = guard.clock orelse return null;
+        return GuardedClock.upstream(inner);
+    }
+    return GuardedClock.upstream(c);
 }
 
 fn budgetExceeded(o: Options, start: i128) bool {
-    if (o.max_time_ns) |budget_ns| {
-        if (o.clock != null and elapsed(o, start) >= budget_ns) return true;
-    }
-    return false;
+    const c = o.clock orelse return false;
+    return GuardedClock.budgetExceededWithUpstream(c, o.max_time_ns, start, upstreamLatch(o.clock));
 }
 
 fn rationalLess(a: R, b: R) bool {
@@ -210,15 +217,21 @@ const ClockGuard = struct {
     }
 
     fn check(guard: *ClockGuard) bool {
-        if (!guard.sourcesMatch()) guard.mutated = true;
+        if (GuardedClock.upstreamMutated(guard.clock)) guard.mutated = true;
+        if (!guard.mutated and !guard.sourcesMatch()) guard.mutated = true;
+        if (guard.mutated) {
+            if (guard.clock) |c| {
+                if (GuardedClock.upstream(c)) |parent| parent.rejectSource();
+            }
+        }
         return !guard.mutated;
     }
 
     fn now(context: *anyopaque) i128 {
         const guard: *@This() = @ptrCast(@alignCast(context));
-        if (!guard.sourcesMatch()) guard.mutated = true;
+        _ = guard.check();
         const t = if (guard.clock) |c| c.now(c.context) else 0;
-        if (!guard.sourcesMatch()) guard.mutated = true;
+        _ = guard.check();
         return t;
     }
 };
@@ -883,6 +896,14 @@ pub fn search(
 ) !?Result {
     @setFloatMode(.strict);
     if (stats) |s| s.calls += 1;
+    if (GuardedClock.upstreamMutated(options.clock)) {
+        if (stats) |s| s.rejected_source += 1;
+        return error.SourceMutated;
+    }
+    if (GuardedClock.upstreamExpired(options.clock)) {
+        if (stats) |s| s.stopped_budget += 1;
+        return null;
+    }
     if (!std.math.isFinite(options.lp_tolerance) or options.lp_tolerance <= 0 or
         !std.math.isFinite(options.rins_agreement_tol) or options.rins_agreement_tol < 0)
     {
@@ -1075,6 +1096,13 @@ fn searchInternal(
         return error.SourceMutated;
     }
 
+    if (upstreamLatch(options.clock)) |parent| {
+        parent.sync();
+        if (parent.expired or parent.stopped) {
+            if (stats) |s| s.stopped_budget += 1;
+            return null;
+        }
+    }
     if (tracker.best_proof) |*winner_ptr| {
         const v_start = stamp(options);
         const ok = winner_ptr.verify(original_model) catch |err| {

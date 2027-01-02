@@ -1,4 +1,4 @@
-# extremum 0.2.5
+# extremum 0.2.6
 
 **MILP safety erratum:** do not rely on v0.1.0 (`6fa047f`) MILP results.
 Independent adversarial review found an invalid cover cut from rounded sums,
@@ -745,7 +745,7 @@ options bit-compatible with v0.2.4:
   `milp.Options.exact_aggr_cuts: bool = false`, `exact_aggr_cuts_max_rounds: usize = 2`,
   `exact_aggr_cuts_node_max_depth: usize = 0`)**:
   combines distinct original rows (`m1 * row_i + m2 * row_j`, coprime positive integers
-  `1 <= m1, m2 <= 12`) in checked `i128` `Rational` arithmetic to cancel bounded or **free**
+  `1 <= m1, m2 <= 64` (`max_multiplier = 64`)) in checked `i128` `Rational` arithmetic to cancel bounded or **free**
   continuous linking slacks (where 1-row `exact_mir` emits `0` cuts) and shared integer
   variables around fractional integers, applies exact Marchand–Wolsey c-MIR/MIR rounding
   and primitive lossless binary64 scaling, and independently replays every proof on the
@@ -784,6 +784,99 @@ On paired interleaved ReleaseFast CPU benchmarks (5 repeats, every solve certifi
 See [`docs/hyper_sparse_and_aggr_cuts.md`](docs/hyper_sparse_and_aggr_cuts.md) and
 [`bench/V025_VERIFICATION.md`](bench/V025_VERIFICATION.md).
 
+## Koberstein long-step BFRT, dirty-row dual pricing & exact `{0, 1/2}`-CG cuts (v0.2.6)
+
+**v1/v2 clock/deadline erratum:** independent reviews found clock architecture
+blockers despite passing the mathematical, certificate, and OOM audits. V3 repairs
+local-stop propagation, positive-budget sibling-stage freezing, non-deadline
+presolve fallback, and distinct presolve-clock deadlines; see
+[`bench/V026_V3_VERIFICATION.md`](bench/V026_V3_VERIFICATION.md). The frozen v1/v2
+snapshots and their historical reports are preserved; their prior qualification
+claims do not supersede the later independent contract gates.
+
+Upgrades the sparse Dual Simplex ratio test and pricing queue and adds opt-in
+exact-rational `{0, 1/2}` Chvátal–Gomory cutting planes in pure zero-dependency Zig
+while keeping `src/certificate.zig` strictly untouched (`329` lines), `.dependencies = .{}`,
+zero C/FFI, and default MILP options bit-compatible with v0.2.5:
+
+- **Koberstein Two-Pass Harris Long-Step BFRT & Hyper-Sparse Dirty-Row Dual Pricing
+  (`extremum.dual_simplex`, `Options.use_bfrt: bool = true`, `Options.use_hyper_sparse: bool = true`)**:
+  replaces short-step candidate sorting with an O(K) zero-sort fast path plus an
+  O(K + k_flip log K) in-place Floyd min-heap long-step Bound-Flipping Ratio Test across
+  boxed variables (`l_j < u_j` finite), adds basis-free pure zero-cost bound-flipping steps
+  (`Stats.bfrt_pure_flips`) updating `x_B` via sparse column updates without eta appends,
+  and maintains an O(1)-indexed dirty-row max-heap (private `DualEngine` indexed heap, `Stats.sparse_pricing_picks`,
+  `Stats.pricing_dirty_updates`) that refreshes only rows touched by each sparse primal update
+  with bit-exact parity against dense DSE scan on the qualification corpus. Optimal
+  certificates and warm-basis rank admission use fresh Banach `certifyBasisInverse`;
+  Farkas/ray terminations pass untouched `src/certificate.zig` at zero tolerance.
+  Linked `ObserverLatch` state separates shared source rejection from deadline
+  identity. `stop()` is local-only: candidate skips and non-deadline fallbacks never
+  freeze their caller. Identical `(context, now)` clocks share their deadline;
+  distinct clocks retain independent stage budgets while polling outer deadlines.
+  All exact stages check frozen upstream state before work/admission, and positive
+  signed elapsed overflow saturates instead of defeating deadlines.
+  Pure flips use numerical zero
+  reduced costs (`d_mag <= dual_tolerance`); final certification is unchanged.
+- **Opt-In Exact-Rational `{0, 1/2}` Chvátal–Gomory Cuts (`extremum.exact_zero_half`,
+  `milp.Options.exact_zero_half_cuts: bool = false`, `exact_zero_half_cuts_max_rounds: usize = 2`,
+  `exact_zero_half_cuts_node_max_depth: usize = 0`, `exact_zero_half_cuts_node_max_rounds: usize = 1`)**:
+  clears per-row minimal positive denominators in checked `i128`, runs bit-packed (`u64`)
+  GF(2) Gaussian elimination with minimum-support pivoting and even-nullspace/pairwise
+  support reduction over tight/near-tight (`slack < 1`) pure-integer rows (`max_candidate_rows = 256`,
+  `max_rows_in_cut = 32`, `max_row_scale = 64`, `max_cuts_per_round = 8`), applies exact
+  integer bound parity adjustments (`.lower_half` / `.upper_half`), divides even coefficients
+  by `2` and floors odd RHS, normalizes to primitive lossless binary64 cuts, and independently
+  replays every proof on the **ORIGINAL unrelaxed MILP** via `ZeroHalfProof.verify` with
+  sticky `ClockGuard` (zero post-check ticks) and single-`defer` OOM-atomic rollback.
+
+```sh
+$ZIG build example-bfrt-zero-half -Doptimize=ReleaseSafe
+$ZIG build bench-v026 -Doptimize=ReleaseFast
+python3 bench/fraction_v026.py --zig "$ZIG"
+```
+
+Historical **v2** five-repeat paired ReleaseFast measurements against frozen v0.2.5
+(`bench/v026_pair.zig`, all 200 solves certified, all 20 case objectives bit-identical):
+- **BFRT / dirty-row LP engine**: `BoxedSparseLP1024` **1.10x**;
+  `BoxedSparseLP2048` **1.23x** (`339.919 -> 275.659 ms`, `1903 -> 1098` pivots,
+  `32 -> 20` LU factorizations); `DegenerateBoxedLP512/1024` **1.09x / 1.14x**
+  with `134 / 153` basis-free flips. `BoxedSparseLP256` is **1.02x** and
+  `SparseLP1024/2048` **1.03x / 1.02x**. Measured regressions are not hidden:
+  `BoxedSparseLP512` is **0.90x** (11.7% slower), `SparseMILP80` **0.89x**
+  (12.4% slower); `SparseMILP160/256` are slightly slower (about 0.1%/0.4%),
+  with unchanged 35-node trees. Shared-host ranges are in the v2 report;
+  no universal speedup or zero-performance-regression claim is made.
+- **Opt-in Zero-Half vs frozen v0.2.5 (`exact_aggr_cuts=true`)**: on the nine measured
+  combinatorial MILPs, the old paired aggregated-MIR baseline emits **0 cuts**;
+  Zero-Half closes the gap in **1 root node**. `OddCyclePackMILP4/6/8`:
+  **18.57x / 44.92x / 125.17x** (`686.269 -> 5.483 ms`, `423 -> 1` nodes);
+  `BlossomMatchMILP4/5/6`: **16.08x / 27.16x / 37.52x**;
+  `Routing2MatchMILP3/4/5`: **6.39x / 8.64x / 11.47x**.
+- **Exact oracle**: **162/162** v0.2.6 Python `Fraction` cases, **702/702** gross
+  forgeries plus **109,572/109,572** two-direction **1-ULP source/cut/presentation
+  forgeries rejected**. **48** full proof replays and **92** validated cuts over
+  **1,538** feasible integer assignments (**3,060** cut-point checks), **0** violations,
+  Debug == ReleaseSafe == ReleaseFast bit-exact in the fresh v2 run.
+  Full v2 suites pass **337/337 tests in each of Debug, ReleaseSafe, and ReleaseFast**,
+  including all four deterministic clock regressions and exhaustive large-heap OOM
+  paths; **15/15** ReleaseSafe public examples pass. Historical v0.2.5/v0.2.4
+  regression-oracle runs are recorded in the v1 report.
+  Numerical LP witnesses retain their requested tolerance; the 1-ULP claim is about
+  exact source authentication and stored cut/presentation fields, not arbitrary
+  alternative primal/dual vectors within that tolerance.
+
+Current **v3** qualification passes **345/345 tests in each mode**, the read-only
+independent clock contract gate **4/4 in each mode**, and a fresh **252-case**
+`Fraction` hull oracle (**4,625 vertices, 0 violations**, bit-identical across modes).
+The in-tree 162-case oracle also passes again; the paired timings above remain historical v2 data.
+
+See [`docs/bfrt_and_zero_half_cuts.md`](docs/bfrt_and_zero_half_cuts.md), current
+[`bench/V026_V3_VERIFICATION.md`](bench/V026_V3_VERIFICATION.md), and historical
+[`bench/V026_V2_VERIFICATION.md`](bench/V026_V2_VERIFICATION.md) /
+[`bench/V026_VERIFICATION.md`](bench/V026_VERIFICATION.md). The additional external
+verifier timing is disclosed separately; no subtractive “inner speedup” is claimed.
+
 ## Modules and implemented algorithms
 
 | Module | Implementation |
@@ -796,6 +889,7 @@ See [`docs/hyper_sparse_and_aggr_cuts.md`](docs/hyper_sparse_and_aggr_cuts.md) a
 | `exact_rc_fix.zig` | Opt-in checked-i128/i256 exact-rational reduced-cost variable fixing (strict `>` tie preservation, subtree restriction & cutoff certificates, `RcFixProof.verify`) |
 | `exact_mir.zig` | Opt-in checked-i128/i256 exact-rational 1-row MIR / c-MIR cuts over bounded mixed continuous/integer/binary rows, primitive integer scaling, `MirProof.verify`, atomic batch admission |
 | `exact_aggr_cuts.zig` | Opt-in checked-i128 exact-rational 2-row aggregated MIR / c-MIR cuts (coprime positive multipliers canceling bounded/free continuous slacks and shared integers), self-contained `AggrMirProof.verify` on the original unrelaxed MILP, `ClockGuard`, and OOM-atomic batch admission |
+| `exact_zero_half.zig` | Opt-in checked-i128 exact-rational `{0, 1/2}` Chvátal–Gomory cuts via bit-packed GF(2) Gaussian elimination, minimum-support + pairwise reduction, exact integer bound parity adjustments, primitive lossless binary64 normalization, self-contained `ZeroHalfProof.verify` on the original unrelaxed MILP, `ClockGuard`, and OOM-atomic batch admission |
 | `exact_coeff_tighten.zig` | Opt-in checked-i128/i256 exact-rational 0–1 big-M / row coefficient tightening on `<=` / `>=` rows, `CoeffTightenProof.verify`, `Clock.now` immutability, OOM-atomic rollback |
 | `exact_conflict.zig` | Opt-in checked-i128/i256 exact-rational 0–1 conflict & probing implication graph (`ConflictEdgeProof`), Bron-Kerbosch clique cut separation (`CliqueProof.verify`), and zero-tolerance node propagation |
 | `exact_implied_bounds.zig` | Opt-in checked-i128/i256 exact-rational binary-conditional implied/variable bounds, primitive integer disaggregated VUB/VLB cuts (`ImpliedBoundProof.verify`), and global/node propagation |
@@ -804,7 +898,7 @@ See [`docs/hyper_sparse_and_aggr_cuts.md`](docs/hyper_sparse_and_aggr_cuts.md) a
 | `sparse_ldl.zig` | Deterministic quotient-graph AMD + iterative `etree` postordering, precomputed CSR row-wise reach, fundamental supernode detection, and allocation-free supernodal-fused regularized sparse $LDL^T$ factorization and zero-copy iterative refinement |
 | `barrier.zig` | Mehrotra/Nesterov–Todd & Homogeneous Self-Dual (HSD) LP/QP/SOC/rotated-SOC solver with sparse AMD/$LDL^T$ KKT; original-coordinate `BarrierCertificate`, zero-tolerance `InfeasibilityCertificate` (Farkas) and `UnboundednessCertificate` (recession + witness); `solveLpWithCrossover` convenience wrapper |
 | `crossover.zig` | Certified primal-dual interior-point-to-simplex LP crossover (`crossoverFromBarrier`, `crossoverFromPoint`, `solveLpWithCrossover`): sparse threshold-Markowitz LU (zero $O(m^2)$ dense buffers), primal/dual superbasic push, sparse revised simplex cleanup, full-rank `BasisCertificate`, and exact untouched `certificate.zig` LP proof verification |
-| `dual_simplex.zig` | Certified hyper-sparse revised Dual Simplex (`solveLp`, `reoptimizeFromBasis`, `reoptimizeWithAddedBoundsAndCuts`) with Gilbert–Peierls topological DFS FTRAN/BTRAN, Markowitz minimum-degree bucket sparse LU, Forrest–Tomlin rank-1 updates, incremental Dual Steepest-Edge (DSE) pricing + periodic Bland fallback, Harris two-pass Bound-Flipping Ratio Test (BFRT), Banach verified-inverse `BasisCertificate` + `BoundedBasis`, exact Farkas / ray witnesses, and untouched `certificate.zig` authentication |
+| `dual_simplex.zig` | Certified hyper-sparse revised Dual Simplex (`solveLp`, `reoptimizeFromBasis`, `reoptimizeWithAddedBoundsAndCuts`) with Gilbert–Peierls topological DFS FTRAN/BTRAN, Markowitz minimum-degree bucket sparse LU, Forrest–Tomlin rank-1 updates, hyper-sparse dirty-row indexed-heap Dual Steepest-Edge (DSE) pricing within private `DualEngine` + periodic Bland fallback, Koberstein two-pass Harris long-step Bound-Flipping Ratio Test (BFRT) with Floyd min-heap and pure zero-cost flips, Banach verified-inverse `BasisCertificate` + `BoundedBasis`, exact Farkas / ray witnesses, and untouched `certificate.zig` authentication |
 | `certificate.zig` | Standalone LP numerical verification and allocation-free checked i128 rational Farkas, optimality, and primal-ray proof verification |
 | `rational_basis.zig` | Standalone checked-i128 dense/CSR reduced structural-basis recovery, owned projections, exact identity replay and outward binary64 enclosure |
 | `exact_gmi.zig` | Opt-in source-bound root & bounded-subtree exact GMI compiler, multi-round cut loop, exact primitive stored rows, full proof replay, atomic batch admission |

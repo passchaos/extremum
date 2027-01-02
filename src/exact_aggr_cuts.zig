@@ -22,6 +22,9 @@ const model = @import("model.zig");
 const cert = @import("certificate.zig");
 const rb = @import("rational_basis.zig");
 const rp = @import("rational_presolve.zig");
+const clock_guard = @import("clock_guard.zig");
+const ObserverLatch = clock_guard.ObserverLatch;
+const GuardedClock = clock_guard.GuardedClock;
 const Allocator = std.mem.Allocator;
 
 pub const R = rb.Rational;
@@ -98,10 +101,7 @@ fn stamp(o: Options) i128 {
 }
 
 fn elapsed(o: Options, start: i128) u64 {
-    const sub = @subWithOverflow(stamp(o), start);
-    if (sub[1] != 0) return 0;
-    const d = sub[0];
-    return if (d > 0) @intCast(@min(d, std.math.maxInt(u64))) else 0;
+    return clock_guard.elapsedNs(stamp(o), start);
 }
 
 fn bitsEq(a: f64, b: f64) bool {
@@ -150,6 +150,7 @@ const ClockGuard = struct {
     x_live: []const f64,
     inner: ?Clock,
     mutated: bool = false,
+    observer: ObserverLatch = .{},
 
     fn latch(g: *ClockGuard) void {
         if (g.mutated) return;
@@ -174,16 +175,16 @@ const ClockGuard = struct {
     }
 
     fn check(g: *ClockGuard) bool {
+        g.observer.sync();
+        g.mutated = g.mutated or g.observer.mutated;
         g.latch();
+        if (g.mutated) g.observer.rejectSource();
         return !g.mutated;
     }
 
-    fn now(ctx: *anyopaque) i128 {
+    fn validate(ctx: *anyopaque) bool {
         const g: *ClockGuard = @ptrCast(@alignCast(ctx));
-        g.latch();
-        const t = if (g.inner) |c| c.now(c.context) else 0;
-        g.latch();
-        return t;
+        return g.check();
     }
 };
 
@@ -815,27 +816,53 @@ pub fn derivePair(
     options: Options,
     stats: ?*Stats,
 ) !AggrMirProof {
+    if (GuardedClock.upstreamMutated(options.clock)) {
+        if (stats) |s| s.rejected_source += 1;
+        return error.SourceMutated;
+    }
+    if (GuardedClock.upstreamExpired(options.clock)) {
+        if (stats) |s| s.stopped_budget += 1;
+        return error.TimeLimit;
+    }
     var src_snap = try m.clone(g);
     defer src_snap.deinit();
 
     const x_snap = try g.dupe(f64, x_lp);
     defer g.free(x_snap);
+    // Reject unsupported models before the LP-only source validator runs.
+    try validateLinearModel(&src_snap);
 
+    const upstream_parent = if (options.clock) |c| GuardedClock.upstream(c) else null;
     var guard = ClockGuard{
         .orig_snap = &src_snap,
         .orig_live = m,
         .x_snap = x_snap,
         .x_live = x_lp,
         .inner = options.clock,
+        .observer = ObserverLatch.linkShared(upstream_parent, options.max_time_ns),
+    };
+    errdefer guard.observer.stop();
+    var wrapped = GuardedClock{
+        .inner = if (options.clock) |c| .{ .context = c.context, .now = c.now } else null,
+        .observer = &guard.observer,
+        .validation_context = &guard,
+        .validate = ClockGuard.validate,
     };
     var g_opts = options;
     if (options.clock != null) {
-        g_opts.clock = .{ .context = &guard, .now = ClockGuard.now };
+        g_opts.clock = .{ .context = &wrapped, .now = GuardedClock.now };
     }
 
     const derive_start = stamp(g_opts);
+    if (!guard.check()) {
+        if (stats) |s| s.rejected_source += 1;
+        return error.SourceMutated;
+    }
+    if (guard.observer.expired or guard.observer.stopped) {
+        if (stats) |s| s.stopped_budget += 1;
+        return error.TimeLimit;
+    }
 
-    try validateLinearModel(&src_snap);
     const n = src_snap.variables.items.len;
     const nrows = src_snap.constraints.items.len;
     if (n == 0 or nrows < 2 or x_snap.len != n) return error.DimensionMismatch;
@@ -1098,6 +1125,10 @@ pub fn derivePair(
         if (stats) |s| s.rejected_source += 1;
         return error.SourceMutated;
     }
+    if (guard.observer.expired or guard.observer.stopped) {
+        if (stats) |s| s.stopped_budget += 1;
+        return error.TimeLimit;
+    }
     if (stats) |s| s.compiled += 1;
     winner_owned = false;
     return winner.proof;
@@ -1110,6 +1141,7 @@ fn isIgnorableSkip(err: anyerror) bool {
         error.NoIntegerVariables,
         error.InfeasibleBounds,
         error.IntegerRhs,
+        error.TimeLimit,
         error.NoViolation,
         error.ZeroCut,
         error.Overflow,
@@ -1189,6 +1221,14 @@ pub fn separateVerifiedOnOriginal(
     stats: *Stats,
 ) !usize {
     if (limit == 0) return 0;
+    if (GuardedClock.upstreamMutated(options.clock)) {
+        stats.rejected_source += 1;
+        return 0;
+    }
+    if (GuardedClock.upstreamExpired(options.clock)) {
+        stats.stopped_budget += 1;
+        return 0;
+    }
     const g = target_m.allocator;
     const n = original_m.variables.items.len;
     if (lp.status != .optimal or n == 0 or target_m.variables.items.len != n or lp.x.len != n) {
@@ -1240,6 +1280,7 @@ pub fn separateVerifiedOnOriginal(
         }
     }
 
+    const upstream_parent = if (options.clock) |c| GuardedClock.upstream(c) else null;
     var guard = ClockGuard{
         .orig_snap = &orig_snap,
         .orig_live = original_m,
@@ -1249,14 +1290,26 @@ pub fn separateVerifiedOnOriginal(
         .x_snap = x_snap,
         .x_live = lp.x,
         .inner = options.clock,
+        .observer = ObserverLatch.linkShared(upstream_parent, options.max_time_ns),
+    };
+    errdefer guard.observer.stop();
+    var wrapped = GuardedClock{
+        .inner = if (options.clock) |c| .{ .context = c.context, .now = c.now } else null,
+        .observer = &guard.observer,
+        .validation_context = &guard,
+        .validate = ClockGuard.validate,
     };
     var g_opts = options;
     if (options.clock != null) {
-        g_opts.clock = .{ .context = &guard, .now = ClockGuard.now };
+        g_opts.clock = .{ .context = &wrapped, .now = GuardedClock.now };
     }
     const batch_start = stamp(g_opts);
     if (!guard.check()) {
         stats.rejected_source += 1;
+        return 0;
+    }
+    if (guard.observer.expired or guard.observer.stopped) {
+        stats.stopped_budget += 1;
         return 0;
     }
 
@@ -1492,11 +1545,9 @@ pub fn separateVerifiedOnOriginal(
             for (plist) |o1| {
                 for (nlist) |o2| {
                     if (pairs_tried >= g_opts.max_pairs) break :cancel_pass;
-                    if (g_opts.max_time_ns) |budget_ns| {
-                        if (g_opts.clock != null and elapsed(g_opts, batch_start) >= budget_ns) {
-                            budget_hit = true;
-                            break :cancel_pass;
-                        }
+                    if (guard.observer.expired or guard.observer.stopped or GuardedClock.budgetExceeded(g_opts.clock, g_opts.max_time_ns, batch_start)) {
+                        budget_hit = true;
+                        break :cancel_pass;
                     }
                     if (!guard.check()) {
                         stats.rejected_source += 1;
@@ -1554,11 +1605,9 @@ pub fn separateVerifiedOnOriginal(
                 for (0..tlist.len) |a_idx| {
                     for (a_idx + 1..tlist.len) |b_idx| {
                         if (pairs_tried >= g_opts.max_pairs) break :unit_pass;
-                        if (g_opts.max_time_ns) |budget_ns| {
-                            if (g_opts.clock != null and elapsed(g_opts, batch_start) >= budget_ns) {
-                                budget_hit = true;
-                                break :unit_pass;
-                            }
+                        if (guard.observer.expired or guard.observer.stopped or GuardedClock.budgetExceeded(g_opts.clock, g_opts.max_time_ns, batch_start)) {
+                            budget_hit = true;
+                            break :unit_pass;
                         }
                         if (!guard.check()) {
                             stats.rejected_source += 1;
@@ -1611,6 +1660,11 @@ pub fn separateVerifiedOnOriginal(
     _ = stamp(g_opts);
     if (!guard.check()) {
         stats.rejected_source += 1;
+        return 0;
+    }
+
+    if (guard.observer.expired or guard.observer.stopped) {
+        if (!budget_hit) stats.stopped_budget += 1;
         return 0;
     }
 

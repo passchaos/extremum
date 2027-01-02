@@ -23,6 +23,8 @@ const model = @import("model.zig");
 const cert = @import("certificate.zig");
 const rb = @import("rational_basis.zig");
 const rp = @import("rational_presolve.zig");
+const clock_guard = @import("clock_guard.zig");
+const GuardedClock = clock_guard.GuardedClock;
 const Allocator = std.mem.Allocator;
 
 pub const R = rb.Rational;
@@ -142,17 +144,11 @@ fn stamp(o: Options) i128 {
 }
 
 fn elapsed(o: Options, start: i128) u64 {
-    const sub = @subWithOverflow(stamp(o), start);
-    if (sub[1] != 0) return 0;
-    const d = sub[0];
-    return if (d > 0) @intCast(@min(d, std.math.maxInt(u64))) else 0;
+    return clock_guard.elapsedNs(stamp(o), start);
 }
 
 fn budgetExceeded(o: Options, start: i128) bool {
-    if (o.max_time_ns) |budget_ns| {
-        if (o.clock != null and elapsed(o, start) >= budget_ns) return true;
-    }
-    return false;
+    return GuardedClock.budgetExceeded(o.clock, o.max_time_ns, start);
 }
 
 fn rationalLess(a: R, b: R) bool {
@@ -934,6 +930,10 @@ pub fn buildGraph(
 ) !ConflictGraph {
     @setFloatMode(.strict);
     if (stats) |s| s.graph_builds += 1;
+    if (GuardedClock.upstreamMutated(options.clock)) {
+        if (stats) |s| s.rejected_source += 1;
+        return error.SourceMutated;
+    }
 
     var source = m.clone(g) catch |err| {
         if (err != error.OutOfMemory) {
@@ -953,7 +953,29 @@ pub fn buildGraph(
         return err;
     };
 
+    if (GuardedClock.upstreamMutated(options.clock)) {
+        if (stats) |s| s.rejected_source += 1;
+        return error.SourceMutated;
+    }
     const n = source.variables.items.len;
+    if (GuardedClock.upstreamExpired(options.clock)) {
+        const edges = try g.alloc(ConflictEdgeProof, 0);
+        errdefer g.free(edges);
+        const unaries = try g.alloc(UnaryFixProof, 0);
+        errdefer g.free(unaries);
+        const csr = try buildCsrFromEdges(g, n, edges);
+        source_owned = false;
+        if (stats) |s| s.stopped_budget += 1;
+        return .{
+            .allocator = g,
+            .source = source,
+            .edges = edges,
+            .unary_fixings = unaries,
+            .adj_offsets = csr.offsets,
+            .adj_neighbors = csr.neighbors,
+            .adj_edge_idx = csr.edge_idx,
+        };
+    }
     const eb = try g.alloc(EffectiveVarBounds, n);
     defer g.free(eb);
     for (source.variables.items, 0..) |mv, j| {
@@ -984,7 +1006,10 @@ pub fn buildGraph(
 
     // 1. Direct exact row lower-activity conflicts (`origin = .row`) and unary fixings.
     var row_edges_count: usize = 0;
-    for (source.constraints.items, 0..) |row, r_idx| {
+    const upstream_expired = GuardedClock.upstreamExpired(options.clock);
+    if (upstream_expired) {
+        if (stats) |s| s.stopped_budget += 1;
+    } else for (source.constraints.items, 0..) |row, r_idx| {
         if (options.max_edges > 0 and edges.items.len >= options.max_edges) {
             if (stats) |s| s.stopped_budget += 1;
             break;
@@ -1105,8 +1130,10 @@ pub fn buildGraph(
     const dedup_row_edges = edges.items.len;
 
     // 2. Bounded exact FBBT probing implications (`origin = .probe`).
-    const probe_added = try addProbeImplicationEdges(g, &source, eb, &edges, options, start, stats);
-    if (probe_added > 0) sortAndDedupEdges(g, &edges);
+    if (!upstream_expired) {
+        const probe_added = try addProbeImplicationEdges(g, &source, eb, &edges, options, start, stats);
+        if (probe_added > 0) sortAndDedupEdges(g, &edges);
+    }
 
     const edges_owned = try edges.toOwnedSlice(g);
     var edges_owned_flag = true;
@@ -1152,7 +1179,7 @@ pub fn buildGraph(
     if (stats) |s| s.verify_ns +|= elapsed(options, v_start);
     if (!ok) return error.InvalidConflictProof;
 
-    if (!cg.matches(m)) {
+    if (GuardedClock.upstreamMutated(options.clock) or !cg.matches(m)) {
         if (stats) |s| s.rejected_source += 1;
         return error.SourceMutated;
     }
@@ -1441,6 +1468,14 @@ pub fn separateWithGraph(
     stats: ?*Stats,
 ) !usize {
     @setFloatMode(.strict);
+    if (GuardedClock.upstreamMutated(options.clock)) {
+        if (stats) |s| s.rejected_source += 1;
+        return error.SourceMutated;
+    }
+    if (GuardedClock.upstreamExpired(options.clock)) {
+        if (stats) |s| s.stopped_budget += 1;
+        return 0;
+    }
     const g = m.allocator;
 
     var snapshot = m.clone(g) catch |err| {
@@ -1683,7 +1718,8 @@ pub fn separateWithGraph(
 
     // Pre-reserve capacity BEFORE final source-match check so commit is OOM-atomic!
     try m.constraints.ensureUnusedCapacity(g, staged_rows.items.len);
-    if (!sameModel(&snapshot, m) or
+    if (GuardedClock.upstreamMutated(options.clock) or
+        !sameModel(&snapshot, m) or
         !sameModel(&snapshot, &lp.source) or
         lp.status != lp_status_snap or
         !sameF64Slice(x_lp_snap, lp.x))
@@ -1692,6 +1728,10 @@ pub fn separateWithGraph(
         return error.SourceMutated;
     }
 
+    if (GuardedClock.upstreamExpired(options.clock)) {
+        if (stats) |s| s.stopped_budget += 1;
+        return 0;
+    }
     const added = staged_rows.items.len;
     m.constraints.appendSliceAssumeCapacity(staged_rows.items);
     staged_rows.clearRetainingCapacity();

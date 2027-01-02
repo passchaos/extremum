@@ -95,4 +95,10 @@ pub fn build(b: *std.Build) void {
     const run_v025 = b.addRunArtifact(v025_bench);
     if (b.args) |args| run_v025.addArgs(args);
     b.step("bench-v025", "Measure v0.2.5 Gilbert-Peierls hyper-sparse dual simplex, Markowitz LU, and 2-row aggregated MIR cuts").dependOn(&run_v025.step);
+    const v026_example = b.addExecutable(.{ .name = "extremum-bfrt-zero-half-example", .root_module = b.createModule(.{ .root_source_file = b.path("examples/bfrt_zero_half.zig"), .target = target, .optimize = optimize, .imports = &.{.{ .name = "extremum", .module = mod }} }) });
+    b.step("example-bfrt-zero-half", "Run a public v0.2.6 Koberstein BFRT dual simplex and exact {0, 1/2}-CG cuts consumer").dependOn(&b.addRunArtifact(v026_example).step);
+    const v026_bench = b.addExecutable(.{ .name = "extremum-v026-bench", .root_module = b.createModule(.{ .root_source_file = b.path("bench/v026.zig"), .target = target, .optimize = optimize, .imports = &.{.{ .name = "extremum", .module = mod }} }) });
+    const run_v026 = b.addRunArtifact(v026_bench);
+    if (b.args) |args| run_v026.addArgs(args);
+    b.step("bench-v026", "Measure v0.2.6 Koberstein BFRT + hyper-sparse dirty-row dual pricing and exact {0, 1/2}-CG cuts").dependOn(&run_v026.step);
 }

@@ -7,6 +7,8 @@ const std = @import("std");
 const model = @import("model.zig");
 const simplex = @import("simplex.zig");
 const rb = @import("rational_basis.zig");
+const clock_guard = @import("clock_guard.zig");
+const GuardedClock = clock_guard.GuardedClock;
 const Allocator = std.mem.Allocator;
 
 pub const R = rb.Rational;
@@ -33,6 +35,7 @@ pub const Stats = struct {
     farkas_from_basis: usize = 0,
     farkas_from_candidate: usize = 0,
     rejected_source: usize = 0,
+    stopped_budget: usize = 0,
     rejected_basis: usize = 0,
     rejected_domain: usize = 0,
     rejected_unbounded: usize = 0,
@@ -48,10 +51,18 @@ fn stamp(o: Options) i128 {
 }
 
 fn elapsed(o: Options, start: i128) u64 {
-    const subtraction = @subWithOverflow(stamp(o), start);
-    if (subtraction[1] != 0) return 0;
-    const d = subtraction[0];
-    return if (d > 0) @intCast(@min(d, std.math.maxInt(u64))) else 0;
+    return clock_guard.elapsedNs(stamp(o), start);
+}
+
+fn checkClock(o: Options, stats: ?*Stats) !void {
+    if (GuardedClock.upstreamMutated(o.clock)) {
+        noteFailure(stats, error.SourceMutated);
+        return error.SourceMutated;
+    }
+    if (GuardedClock.upstreamExpired(o.clock)) {
+        if (stats) |s| s.stopped_budget += 1;
+        return error.TimeLimit;
+    }
 }
 
 fn magnitude(n: i128) !u128 {
@@ -950,9 +961,11 @@ pub fn certifyDual(
     stats: ?*Stats,
 ) !DualBound {
     if (stats) |s| s.dual_attempted += 1;
+    try checkClock(options, stats);
     var source = try cloneSnapshot(g, m, stats);
     defer source.deinit();
     const start = stamp(options);
+    try checkClock(options, stats);
 
     var result = buildDualBound(g, &source, y, 0, stats) catch |err| {
         failWithClock(stats, options, start, err);
@@ -961,6 +974,7 @@ pub fn certifyDual(
     errdefer result.deinit();
 
     recordElapsed(stats, options, start);
+    try checkClock(options, stats);
     if (!result.matches(m)) {
         noteFailure(stats, error.SourceMutated);
         return error.SourceMutated;
@@ -982,9 +996,11 @@ pub fn certifyDualF64(
     stats: ?*Stats,
 ) !DualBound {
     if (stats) |s| s.dual_attempted += 1;
+    try checkClock(options, stats);
     var source = try cloneSnapshot(g, m, stats);
     defer source.deinit();
     const start = stamp(options);
+    try checkClock(options, stats);
 
     const y = g.alloc(R, y_f64.len) catch |err| {
         recordElapsed(stats, options, start);
@@ -1005,6 +1021,7 @@ pub fn certifyDualF64(
     errdefer result.deinit();
 
     recordElapsed(stats, options, start);
+    try checkClock(options, stats);
     if (!result.matches(m)) {
         noteFailure(stats, error.SourceMutated);
         return error.SourceMutated;
@@ -1028,9 +1045,11 @@ pub fn certifyBasis(
     stats: ?*Stats,
 ) !DualBound {
     if (stats) |s| s.dual_attempted += 1;
+    try checkClock(options, stats);
     var source = try cloneSnapshot(g, m, stats);
     defer source.deinit();
     const start = stamp(options);
+    try checkClock(options, stats);
 
     var canonical = ExactCanonical.init(g, &source, false) catch |err| {
         failWithClock(stats, options, start, err);
@@ -1058,6 +1077,7 @@ pub fn certifyBasis(
     errdefer result.deinit();
 
     recordElapsed(stats, options, start);
+    try checkClock(options, stats);
     if (!result.matches(m)) {
         noteFailure(stats, error.SourceMutated);
         return error.SourceMutated;
@@ -1084,9 +1104,11 @@ pub fn certifyLp(
     stats: ?*Stats,
 ) !DualBound {
     if (stats) |s| s.dual_attempted += 1;
+    try checkClock(options, stats);
     var source = try cloneSnapshot(g, m, stats);
     defer source.deinit();
     const start = stamp(options);
+    try checkClock(options, stats);
 
     validateLinearModel(&source) catch |err| {
         failWithClock(stats, options, start, err);
@@ -1234,6 +1256,7 @@ pub fn certifyLp(
     errdefer result.deinit();
 
     recordElapsed(stats, options, start);
+    try checkClock(options, stats);
     if (!result.matches(m)) {
         noteFailure(stats, error.SourceMutated);
         return error.SourceMutated;
@@ -1258,9 +1281,11 @@ pub fn certifyFarkas(
     stats: ?*Stats,
 ) !FarkasCertificate {
     if (stats) |s| s.farkas_attempted += 1;
+    try checkClock(options, stats);
     var source = try cloneSnapshot(g, m, stats);
     defer source.deinit();
     const start = stamp(options);
+    try checkClock(options, stats);
 
     var result = buildLinearFarkas(g, &source, y, 0, stats) catch |err| {
         failWithClock(stats, options, start, err);
@@ -1269,6 +1294,7 @@ pub fn certifyFarkas(
     errdefer result.deinit();
 
     recordElapsed(stats, options, start);
+    try checkClock(options, stats);
     if (!result.matches(m)) {
         noteFailure(stats, error.SourceMutated);
         return error.SourceMutated;
@@ -1290,9 +1316,11 @@ pub fn certifyFarkasF64(
     stats: ?*Stats,
 ) !FarkasCertificate {
     if (stats) |s| s.farkas_attempted += 1;
+    try checkClock(options, stats);
     var source = try cloneSnapshot(g, m, stats);
     defer source.deinit();
     const start = stamp(options);
+    try checkClock(options, stats);
 
     const y = g.alloc(R, y_f64.len) catch |err| {
         recordElapsed(stats, options, start);
@@ -1313,6 +1341,7 @@ pub fn certifyFarkasF64(
     errdefer result.deinit();
 
     recordElapsed(stats, options, start);
+    try checkClock(options, stats);
     if (!result.matches(m)) {
         noteFailure(stats, error.SourceMutated);
         return error.SourceMutated;
@@ -1333,9 +1362,11 @@ pub fn certifyBoundInfeasibility(
     stats: ?*Stats,
 ) !FarkasCertificate {
     if (stats) |s| s.farkas_attempted += 1;
+    try checkClock(options, stats);
     var source = try cloneSnapshot(g, m, stats);
     defer source.deinit();
     const start = stamp(options);
+    try checkClock(options, stats);
 
     const found = findBoundInfeasibility(g, &source, stats) catch |err| {
         failWithClock(stats, options, start, err);
@@ -1348,6 +1379,7 @@ pub fn certifyBoundInfeasibility(
     errdefer result.deinit();
 
     recordElapsed(stats, options, start);
+    try checkClock(options, stats);
     if (!result.matches(m)) {
         noteFailure(stats, error.SourceMutated);
         return error.SourceMutated;
@@ -1372,9 +1404,11 @@ pub fn certifyFarkasFromBasisRow(
     stats: ?*Stats,
 ) !FarkasCertificate {
     if (stats) |s| s.farkas_attempted += 1;
+    try checkClock(options, stats);
     var source = try cloneSnapshot(g, m, stats);
     defer source.deinit();
     const start = stamp(options);
+    try checkClock(options, stats);
 
     var canonical = ExactCanonical.init(g, &source, true) catch |err| {
         failWithClock(stats, options, start, err);
@@ -1480,6 +1514,7 @@ pub fn certifyFarkasFromBasisRow(
     errdefer final.deinit();
 
     recordElapsed(stats, options, start);
+    try checkClock(options, stats);
     if (!final.matches(m)) {
         noteFailure(stats, error.SourceMutated);
         return error.SourceMutated;
@@ -1501,9 +1536,11 @@ pub fn certifyInfeasibleLp(
     stats: ?*Stats,
 ) !FarkasCertificate {
     if (stats) |s| s.farkas_attempted += 1;
+    try checkClock(options, stats);
     var source = try cloneSnapshot(g, m, stats);
     defer source.deinit();
     const start = stamp(options);
+    try checkClock(options, stats);
 
     validateLinearModel(&source) catch |err| {
         failWithClock(stats, options, start, err);
@@ -1526,6 +1563,7 @@ pub fn certifyInfeasibleLp(
         var bound_cert = bound_cert_const.*;
         errdefer bound_cert.deinit();
         recordElapsed(stats, options, start);
+        try checkClock(options, stats);
         if (!bound_cert.matches(m)) {
             noteFailure(stats, error.SourceMutated);
             return error.SourceMutated;
@@ -1578,6 +1616,7 @@ pub fn certifyInfeasibleLp(
     errdefer result.deinit();
 
     recordElapsed(stats, options, start);
+    try checkClock(options, stats);
     if (!result.matches(m)) {
         noteFailure(stats, error.SourceMutated);
         return error.SourceMutated;

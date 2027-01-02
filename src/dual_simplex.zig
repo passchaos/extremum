@@ -43,6 +43,9 @@ const barrier = @import("barrier.zig");
 const crossover = @import("crossover.zig");
 const exact_presolve = @import("exact_presolve.zig");
 const Allocator = std.mem.Allocator;
+const clock_guard = @import("clock_guard.zig");
+const ObserverLatch = clock_guard.ObserverLatch;
+const GuardedClock = clock_guard.GuardedClock;
 
 pub const Clock = barrier.Clock;
 pub const Status = simplex.Status;
@@ -95,6 +98,9 @@ pub const Stats = struct {
     phase1_pivots: usize = 0,
     phase2_pivots: usize = 0,
     bfrt_flips: usize = 0,
+    bfrt_pure_flips: usize = 0,
+    sparse_pricing_picks: usize = 0,
+    pricing_dirty_updates: usize = 0,
     dse_updates: usize = 0,
     dse_refreshes: usize = 0,
     bland_fallbacks: usize = 0,
@@ -504,11 +510,15 @@ const ClockGuard = struct {
     snapshot: *const model.Model,
     clock: ?Clock,
     mutated: bool = false,
+    observer: ObserverLatch = .{},
 
     fn latch(guard: *ClockGuard) void {
-        if (!sameModelFull(guard.snapshot, guard.original)) {
+        guard.observer.sync();
+        guard.mutated = guard.mutated or guard.observer.mutated;
+        if (!guard.mutated and !sameModelFull(guard.snapshot, guard.original)) {
             guard.mutated = true;
         }
+        if (guard.mutated) guard.observer.rejectSource();
     }
 
     fn check(guard: *ClockGuard) bool {
@@ -516,12 +526,20 @@ const ClockGuard = struct {
         return !guard.mutated;
     }
 
+    fn validate(context: *anyopaque) bool {
+        const guard: *@This() = @ptrCast(@alignCast(context));
+        return guard.check();
+    }
+
     fn now(context: *anyopaque) i128 {
         const guard: *@This() = @ptrCast(@alignCast(context));
-        guard.latch();
-        const t = if (guard.clock) |c| c.now(c.context) else 0;
-        guard.latch();
-        return t;
+        var wrapped = GuardedClock{
+            .inner = if (guard.clock) |c| .{ .context = c.context, .now = c.now } else null,
+            .observer = &guard.observer,
+            .validation_context = guard,
+            .validate = validate,
+        };
+        return GuardedClock.now(&wrapped);
     }
 };
 
@@ -530,17 +548,11 @@ fn stamp(o: Options) i128 {
 }
 
 fn elapsed(o: Options, start: i128) u64 {
-    const sub = @subWithOverflow(stamp(o), start);
-    if (sub[1] != 0) return 0;
-    const d = sub[0];
-    return if (d > 0) @intCast(@min(d, std.math.maxInt(u64))) else 0;
+    return clock_guard.elapsedNs(stamp(o), start);
 }
 
 fn budgetExceeded(o: Options, start: i128) bool {
-    if (o.max_time_ns) |budget_ns| {
-        if (o.clock != null and elapsed(o, start) >= budget_ns) return true;
-    }
-    return false;
+    return GuardedClock.budgetExceeded(o.clock, o.max_time_ns, start);
 }
 
 fn validateLinearModel(m: *const model.Model) !void {
@@ -584,6 +596,9 @@ pub fn mergeStats(dst: *Stats, add: Stats) void {
     dst.phase1_pivots +|= add.phase1_pivots;
     dst.phase2_pivots +|= add.phase2_pivots;
     dst.bfrt_flips +|= add.bfrt_flips;
+    dst.bfrt_pure_flips +|= add.bfrt_pure_flips;
+    dst.sparse_pricing_picks +|= add.sparse_pricing_picks;
+    dst.pricing_dirty_updates +|= add.pricing_dirty_updates;
     dst.dse_updates +|= add.dse_updates;
     dst.dse_refreshes +|= add.dse_refreshes;
     dst.bland_fallbacks +|= add.bland_fallbacks;
@@ -3901,13 +3916,39 @@ const RatioCand = struct {
     ratio_strict: f64,
     ratio_relaxed: f64,
     abs_tau: f64,
+    d_mag: f64,
     flip_delta: f64,
     can_flip: bool,
 };
 
-fn ratioCandLess(_: void, a: RatioCand, b: RatioCand) bool {
+inline fn ratioRelaxedLess(a: RatioCand, b: RatioCand) bool {
+    // Flippable zero-reduced-cost candidates can always flip at theta = 0 without
+    // violating any unflipped candidate's relaxed dual bound, so order them first.
+    const ra = if (a.can_flip and a.d_mag == 0.0) 0.0 else a.ratio_relaxed;
+    const rb = if (b.can_flip and b.d_mag == 0.0) 0.0 else b.ratio_relaxed;
+    if (ra != rb) return ra < rb;
     if (a.ratio_strict != b.ratio_strict) return a.ratio_strict < b.ratio_strict;
+    if (a.can_flip != b.can_flip) return a.can_flip;
+    if (a.can_flip and a.flip_delta != b.flip_delta) return a.flip_delta < b.flip_delta;
     return a.col < b.col;
+}
+
+fn ratioHeapSiftDown(items: []RatioCand, start_idx: usize, heap_len: usize) void {
+    var i = start_idx;
+    while (true) {
+        const left = 2 * i + 1;
+        if (left >= heap_len) break;
+        var best = left;
+        const right = left + 1;
+        if (right < heap_len and ratioRelaxedLess(items[right], items[left])) {
+            best = right;
+        }
+        if (!ratioRelaxedLess(items[best], items[i])) break;
+        const tmp = items[i];
+        items[i] = items[best];
+        items[best] = tmp;
+        i = best;
+    }
 }
 
 const DualEngine = struct {
@@ -3958,8 +3999,19 @@ const DualEngine = struct {
     alpha_val: []f64,
     alpha_mark: []usize,
     alpha_stamp: usize = 0,
-    alpha_nz: std.ArrayList(usize) = .empty,
-    cands: std.ArrayList(RatioCand) = .empty,
+    alpha_nz_buf: []usize,
+    alpha_nz_len: usize = 0,
+    cands_buf: []RatioCand,
+    // Hyper-sparse dual pricing: exact indexed binary max-heap of primal-infeasible basic rows + dirty-row queue.
+    infeas_heap: []usize,
+    infeas_pos: []usize,
+    infeas_score: []f64,
+    infeas_sp: []f64,
+    infeas_viol: []f64,
+    infeas_len: usize = 0,
+    dirty_rows: []usize,
+    dirty_mark: []u32,
+    dirty_stamp: u32 = 0,
 
     farkas_s_p: f64 = 0.0,
     farkas_valid: bool = false,
@@ -3976,8 +4028,6 @@ const DualEngine = struct {
     fn deinit(e: *DualEngine) void {
         const g = e.g;
         e.lu.deinit();
-        e.alpha_nz.deinit(g);
-        e.cands.deinit(g);
         g.free(e.orig_lo);
         g.free(e.orig_hi);
         g.free(e.orig_cost);
@@ -4011,6 +4061,15 @@ const DualEngine = struct {
         g.free(e.flip_mark);
         g.free(e.alpha_val);
         g.free(e.alpha_mark);
+        g.free(e.alpha_nz_buf);
+        g.free(e.cands_buf);
+        g.free(e.infeas_heap);
+        g.free(e.infeas_pos);
+        g.free(e.infeas_score);
+        g.free(e.infeas_sp);
+        g.free(e.infeas_viol);
+        g.free(e.dirty_rows);
+        g.free(e.dirty_mark);
         e.a_csr.deinit();
         e.a_csc.deinit();
         e.* = undefined;
@@ -4176,6 +4235,47 @@ const DualEngine = struct {
         errdefer if (am_owned) g.free(alpha_mark);
         @memset(alpha_mark, 0);
 
+        const alpha_nz_buf = try g.alloc(usize, total);
+        var anz_owned = true;
+        errdefer if (anz_owned) g.free(alpha_nz_buf);
+
+        const cands_buf = try g.alloc(RatioCand, total);
+        var cb_owned = true;
+        errdefer if (cb_owned) g.free(cands_buf);
+
+        const infeas_heap = try g.alloc(usize, m);
+        var ih_owned = true;
+        errdefer if (ih_owned) g.free(infeas_heap);
+
+        const infeas_pos = try g.alloc(usize, m);
+        var ip_owned = true;
+        errdefer if (ip_owned) g.free(infeas_pos);
+        @memset(infeas_pos, none);
+
+        const infeas_score = try g.alloc(f64, m);
+        var isc_owned = true;
+        errdefer if (isc_owned) g.free(infeas_score);
+        @memset(infeas_score, 0.0);
+
+        const infeas_sp = try g.alloc(f64, m);
+        var isp_owned = true;
+        errdefer if (isp_owned) g.free(infeas_sp);
+        @memset(infeas_sp, 0.0);
+
+        const infeas_viol = try g.alloc(f64, m);
+        var iv_owned = true;
+        errdefer if (iv_owned) g.free(infeas_viol);
+        @memset(infeas_viol, 0.0);
+
+        const dirty_rows = try g.alloc(usize, m);
+        var dr_owned = true;
+        errdefer if (dr_owned) g.free(dirty_rows);
+
+        const dirty_mark = try g.alloc(u32, m);
+        var dm_owned = true;
+        errdefer if (dm_owned) g.free(dirty_mark);
+        @memset(dirty_mark, 0);
+
         var lu: SparseFactor = undefined;
         var lu_ready = false;
         errdefer if (lu_ready) lu.deinit();
@@ -4303,6 +4403,15 @@ const DualEngine = struct {
         fm_owned = false;
         av_owned = false;
         am_owned = false;
+        anz_owned = false;
+        cb_owned = false;
+        ih_owned = false;
+        ip_owned = false;
+        isc_owned = false;
+        isp_owned = false;
+        iv_owned = false;
+        dr_owned = false;
+        dm_owned = false;
 
         return .{
             .g = g,
@@ -4346,6 +4455,15 @@ const DualEngine = struct {
             .flip_mark = flip_mark,
             .alpha_val = alpha_val,
             .alpha_mark = alpha_mark,
+            .alpha_nz_buf = alpha_nz_buf,
+            .cands_buf = cands_buf,
+            .infeas_heap = infeas_heap,
+            .infeas_pos = infeas_pos,
+            .infeas_score = infeas_score,
+            .infeas_sp = infeas_sp,
+            .infeas_viol = infeas_viol,
+            .dirty_rows = dirty_rows,
+            .dirty_mark = dirty_mark,
             .piv_threshold = opts.lu_pivot_threshold,
             .max_updates = opts.lu_max_updates,
             .primal_tol = opts.tolerance,
@@ -4492,7 +4610,7 @@ const DualEngine = struct {
             @memset(e.beta, 1.0);
             return;
         }
-        if (e.m <= 256) {
+        if (e.m <= 256 or (e.m <= 2048 and e.lu.base_nnz <= 12 * e.m)) {
             @memset(e.rho_buf, 0.0);
             for (0..e.m) |p| {
                 const rnz = e.lu.btranUnitSparse(p, e.rho_buf, e.rho_nz_buf, null, null, null, e.stats);
@@ -4509,8 +4627,184 @@ const DualEngine = struct {
         }
     }
 
-    fn computeSparseAlphaFromNz(e: *DualEngine, rho_nz: []const usize) !void {
-        e.alpha_nz.clearRetainingCapacity();
+    inline fn syncBasicZ(e: *DualEngine) void {
+        for (0..e.m) |p| {
+            e.z[e.basis[p]] = e.z_b[p];
+        }
+    }
+
+    inline fn infeasBetter(e: *const DualEngine, p1: usize, p2: usize) bool {
+        const s1 = e.infeas_score[p1];
+        const s2 = e.infeas_score[p2];
+        if (s1 != s2) return s1 > s2;
+        return e.basis[p1] < e.basis[p2];
+    }
+
+    fn infeasSiftUp(e: *DualEngine, start_idx: usize) void {
+        var idx = start_idx;
+        const p = e.infeas_heap[idx];
+        while (idx > 0) {
+            const parent = (idx - 1) >> 1;
+            const pp = e.infeas_heap[parent];
+            if (!e.infeasBetter(p, pp)) break;
+            e.infeas_heap[idx] = pp;
+            e.infeas_pos[pp] = idx;
+            idx = parent;
+        }
+        e.infeas_heap[idx] = p;
+        e.infeas_pos[p] = idx;
+    }
+
+    fn infeasSiftDown(e: *DualEngine, start_idx: usize) void {
+        var idx = start_idx;
+        const n_h = e.infeas_len;
+        const p = e.infeas_heap[idx];
+        while (true) {
+            const left = (idx << 1) + 1;
+            if (left >= n_h) break;
+            var best = left;
+            var bp = e.infeas_heap[left];
+            const right = left + 1;
+            if (right < n_h) {
+                const rp = e.infeas_heap[right];
+                if (e.infeasBetter(rp, bp)) {
+                    best = right;
+                    bp = rp;
+                }
+            }
+            if (!e.infeasBetter(bp, p)) break;
+            e.infeas_heap[idx] = bp;
+            e.infeas_pos[bp] = idx;
+            idx = best;
+        }
+        e.infeas_heap[idx] = p;
+        e.infeas_pos[p] = idx;
+    }
+
+    fn updateInfeasRow(e: *DualEngine, p: usize) !void {
+        const col = e.basis[p];
+        const zv = e.z_b[p];
+        if (!std.math.isFinite(zv)) return error.Singular;
+        var sp: f64 = 0.0;
+        var viol: f64 = 0.0;
+        if (std.math.isFinite(e.lo[col]) and zv < e.lo[col] - e.primal_tol) {
+            sp = 1.0;
+            viol = e.lo[col] - zv;
+        } else if (std.math.isFinite(e.hi[col]) and zv > e.hi[col] + e.primal_tol) {
+            sp = -1.0;
+            viol = zv - e.hi[col];
+        }
+        const pos = e.infeas_pos[p];
+        if (viol > 0.0) {
+            const b_w = @max(1e-4, e.beta[p]);
+            e.infeas_sp[p] = sp;
+            e.infeas_viol[p] = viol;
+            e.infeas_score[p] = (viol * viol) / b_w;
+            if (pos == none) {
+                const idx = e.infeas_len;
+                e.infeas_heap[idx] = p;
+                e.infeas_pos[p] = idx;
+                e.infeas_len = idx + 1;
+                e.infeasSiftUp(idx);
+            } else {
+                e.infeasSiftUp(pos);
+                e.infeasSiftDown(e.infeas_pos[p]);
+            }
+        } else if (pos != none) {
+            const last = e.infeas_len - 1;
+            e.infeas_len = last;
+            e.infeas_pos[p] = none;
+            if (pos < last) {
+                const moved = e.infeas_heap[last];
+                e.infeas_heap[pos] = moved;
+                e.infeas_pos[moved] = pos;
+                e.infeasSiftUp(pos);
+                e.infeasSiftDown(e.infeas_pos[moved]);
+            }
+        }
+    }
+
+    fn rebuildInfeasHeap(e: *DualEngine) !void {
+        @memset(e.infeas_pos, none);
+        var len: usize = 0;
+        for (0..e.m) |p| {
+            const col = e.basis[p];
+            const zv = e.z_b[p];
+            if (!std.math.isFinite(zv)) return error.Singular;
+            var sp: f64 = 0.0;
+            var viol: f64 = 0.0;
+            if (std.math.isFinite(e.lo[col]) and zv < e.lo[col] - e.primal_tol) {
+                sp = 1.0;
+                viol = e.lo[col] - zv;
+            } else if (std.math.isFinite(e.hi[col]) and zv > e.hi[col] + e.primal_tol) {
+                sp = -1.0;
+                viol = zv - e.hi[col];
+            } else {
+                continue;
+            }
+            const b_w = @max(1e-4, e.beta[p]);
+            e.infeas_sp[p] = sp;
+            e.infeas_viol[p] = viol;
+            e.infeas_score[p] = (viol * viol) / b_w;
+            e.infeas_heap[len] = p;
+            e.infeas_pos[p] = len;
+            len += 1;
+        }
+        e.infeas_len = len;
+        if (len > 1) {
+            var k = len >> 1;
+            while (k > 0) {
+                k -= 1;
+                e.infeasSiftDown(k);
+            }
+        }
+    }
+
+    inline fn nextDirtyStamp(e: *DualEngine) u32 {
+        if (e.dirty_stamp == std.math.maxInt(u32)) {
+            @memset(e.dirty_mark, 0);
+            e.dirty_stamp = 1;
+        } else {
+            e.dirty_stamp += 1;
+        }
+        return e.dirty_stamp;
+    }
+
+    fn flushDirtyRows(
+        e: *DualEngine,
+        list_a: []const usize,
+        list_b: []const usize,
+        extra_p: usize,
+    ) !void {
+        const stp = e.nextDirtyStamp();
+        var dlen: usize = 0;
+        for (list_a) |r| {
+            if (e.dirty_mark[r] != stp) {
+                e.dirty_mark[r] = stp;
+                e.dirty_rows[dlen] = r;
+                dlen += 1;
+            }
+        }
+        for (list_b) |r| {
+            if (e.dirty_mark[r] != stp) {
+                e.dirty_mark[r] = stp;
+                e.dirty_rows[dlen] = r;
+                dlen += 1;
+            }
+        }
+        if (extra_p != none and e.dirty_mark[extra_p] != stp) {
+            e.dirty_mark[extra_p] = stp;
+            e.dirty_rows[dlen] = extra_p;
+            dlen += 1;
+        }
+        for (e.dirty_rows[0..dlen]) |r| {
+            try e.updateInfeasRow(r);
+        }
+        e.stats.pricing_dirty_updates +|= dlen;
+    }
+
+    fn computeSparseAlphaFromNz(e: *DualEngine, rho_nz: []const usize) void {
+        var anz_len: usize = 0;
         e.alpha_stamp +%= 1;
         if (e.alpha_stamp == 0) {
             @memset(e.alpha_mark, 0);
@@ -4524,22 +4818,28 @@ const DualEngine = struct {
             if (@abs(ri) <= 1e-16) continue;
 
             const log_col = e.n + i;
-            e.alpha_mark[log_col] = stp;
-            e.alpha_val[log_col] = -ri;
-            try e.alpha_nz.append(e.g, log_col);
+            if (e.col_status[log_col] != .basic) {
+                e.alpha_mark[log_col] = stp;
+                e.alpha_val[log_col] = -ri;
+                e.alpha_nz_buf[anz_len] = log_col;
+                anz_len += 1;
+            }
 
             for (csr.ptr[i]..csr.ptr[i + 1]) |k| {
                 const j = csr.index[k];
+                if (e.col_status[j] == .basic) continue;
                 const contrib = ri * csr.value[k];
                 if (e.alpha_mark[j] != stp) {
                     e.alpha_mark[j] = stp;
                     e.alpha_val[j] = contrib;
-                    try e.alpha_nz.append(e.g, j);
+                    e.alpha_nz_buf[anz_len] = j;
+                    anz_len += 1;
                 } else {
                     e.alpha_val[j] += contrib;
                 }
             }
         }
+        e.alpha_nz_len = anz_len;
     }
 
     fn alignBoxedAndCountDualViolations(e: *DualEngine) usize {
@@ -4575,8 +4875,8 @@ const DualEngine = struct {
         return viol;
     }
 
-    fn computeSparseAlpha(e: *DualEngine) !void {
-        e.alpha_nz.clearRetainingCapacity();
+    fn computeSparseAlpha(e: *DualEngine) void {
+        var anz_len: usize = 0;
         e.alpha_stamp +%= 1;
         if (e.alpha_stamp == 0) {
             @memset(e.alpha_mark, 0);
@@ -4590,22 +4890,28 @@ const DualEngine = struct {
             if (@abs(ri) <= 1e-16) continue;
 
             const log_col = e.n + i;
-            e.alpha_mark[log_col] = stp;
-            e.alpha_val[log_col] = -ri;
-            try e.alpha_nz.append(e.g, log_col);
+            if (e.col_status[log_col] != .basic) {
+                e.alpha_mark[log_col] = stp;
+                e.alpha_val[log_col] = -ri;
+                e.alpha_nz_buf[anz_len] = log_col;
+                anz_len += 1;
+            }
 
             for (csr.ptr[i]..csr.ptr[i + 1]) |k| {
                 const j = csr.index[k];
+                if (e.col_status[j] == .basic) continue;
                 const contrib = ri * csr.value[k];
                 if (e.alpha_mark[j] != stp) {
                     e.alpha_mark[j] = stp;
                     e.alpha_val[j] = contrib;
-                    try e.alpha_nz.append(e.g, j);
+                    e.alpha_nz_buf[anz_len] = j;
+                    anz_len += 1;
                 } else {
                     e.alpha_val[j] += contrib;
                 }
             }
         }
+        e.alpha_nz_len = anz_len;
     }
 
     fn fillColumn(e: *const DualEngine, col: usize, out: []f64) void {
@@ -4619,6 +4925,68 @@ const DualEngine = struct {
         }
     }
 
+    fn computeFlipDz(
+        e: *DualEngine,
+        hyper: bool,
+        flip_cols: []const usize,
+        flip_rhs_nz_out: *[]usize,
+        flip_dz_nz_out: *[]usize,
+    ) void {
+        if (hyper) {
+            if (e.flip_stamp == std.math.maxInt(u32)) {
+                @memset(e.flip_mark, 0);
+                e.flip_stamp = 1;
+            } else {
+                e.flip_stamp += 1;
+            }
+            const fstp = e.flip_stamp;
+            var flen: usize = 0;
+            for (flip_cols) |fj| {
+                const delta_z = if (e.col_status[fj] == .at_lower)
+                    (e.hi[fj] - e.lo[fj])
+                else
+                    (e.lo[fj] - e.hi[fj]);
+                if (fj < e.n) {
+                    for (e.a_csc.ptr[fj]..e.a_csc.ptr[fj + 1]) |k| {
+                        const r = e.a_csc.index[k];
+                        e.flip_rhs[r] -= e.a_csc.value[k] * delta_z;
+                        if (e.flip_mark[r] != fstp) {
+                            e.flip_mark[r] = fstp;
+                            e.flip_rhs_nz_buf[flen] = r;
+                            flen += 1;
+                        }
+                    }
+                } else {
+                    const r = fj - e.n;
+                    e.flip_rhs[r] += delta_z;
+                    if (e.flip_mark[r] != fstp) {
+                        e.flip_mark[r] = fstp;
+                        e.flip_rhs_nz_buf[flen] = r;
+                        flen += 1;
+                    }
+                }
+            }
+            flip_rhs_nz_out.* = e.flip_rhs_nz_buf[0..flen];
+            flip_dz_nz_out.* = e.lu.ftranSparse(flip_rhs_nz_out.*, e.flip_rhs, e.flip_dz, e.flip_dz_nz_buf, e.stats);
+        } else {
+            @memset(e.flip_rhs, 0.0);
+            for (flip_cols) |fj| {
+                const delta_z = if (e.col_status[fj] == .at_lower)
+                    (e.hi[fj] - e.lo[fj])
+                else
+                    (e.lo[fj] - e.hi[fj]);
+                if (fj < e.n) {
+                    for (e.a_csc.ptr[fj]..e.a_csc.ptr[fj + 1]) |k| {
+                        e.flip_rhs[e.a_csc.index[k]] -= e.a_csc.value[k] * delta_z;
+                    }
+                } else {
+                    e.flip_rhs[fj - e.n] += delta_z;
+                }
+            }
+            e.lu.ftran(e.flip_rhs, e.flip_dz);
+        }
+    }
+
     fn runDualLoop(
         e: *DualEngine,
         opts: Options,
@@ -4627,57 +4995,85 @@ const DualEngine = struct {
         is_phase1: bool,
     ) !Status {
         const piv_tol: f64 = 1e-10;
+        const hyper = opts.use_hyper_sparse;
         var degenerate_streak: usize = 0;
         var total_local_pivots: usize = 0;
+
+        if (hyper) try e.rebuildInfeasHeap();
 
         while (e.iterations < opts.max_iterations) {
             if (total_local_pivots % 16 == 0) {
                 if (!guard.check()) return error.SourceMutated;
-                if (budgetExceeded(opts, start)) return .iteration_limit;
+                if (budgetExceeded(opts, start) or guard.observer.expired) {
+                    e.syncBasicZ();
+                    return .iteration_limit;
+                }
             }
 
             const use_bland = (opts.pricing == .bland) or
                 (degenerate_streak >= 16) or
-                (total_local_pivots > 0 and total_local_pivots % 64 == 63);
+                (total_local_pivots > 0 and total_local_pivots % 256 == 255);
             if (use_bland and opts.pricing != .bland) e.stats.bland_fallbacks += 1;
 
             var leave_p: usize = none;
             var leave_sp: f64 = 0.0;
             var leave_delta: f64 = 0.0;
-            var best_score: f64 = -1.0;
-            var best_col: usize = none;
 
-            for (0..e.m) |p| {
-                const col = e.basis[p];
-                const zv = e.z_b[p];
-                if (!std.math.isFinite(zv)) return error.Singular;
-                var sp: f64 = 0.0;
-                var viol: f64 = 0.0;
-                if (std.math.isFinite(e.lo[col]) and zv < e.lo[col] - e.primal_tol) {
-                    sp = 1.0;
-                    viol = e.lo[col] - zv;
-                } else if (std.math.isFinite(e.hi[col]) and zv > e.hi[col] + e.primal_tol) {
-                    sp = -1.0;
-                    viol = zv - e.hi[col];
-                } else {
-                    continue;
-                }
-                if (use_bland) {
-                    if (leave_p == none or col < best_col) {
-                        leave_p = p;
-                        leave_sp = sp;
-                        leave_delta = viol;
-                        best_col = col;
+            if (hyper) {
+                if (e.infeas_len > 0) {
+                    if (use_bland) {
+                        var best_col: usize = none;
+                        for (e.infeas_heap[0..e.infeas_len]) |p| {
+                            const col = e.basis[p];
+                            if (leave_p == none or col < best_col) {
+                                leave_p = p;
+                                leave_sp = e.infeas_sp[p];
+                                leave_delta = e.infeas_viol[p];
+                                best_col = col;
+                            }
+                        }
+                    } else {
+                        leave_p = e.infeas_heap[0];
+                        leave_sp = e.infeas_sp[leave_p];
+                        leave_delta = e.infeas_viol[leave_p];
+                        e.stats.sparse_pricing_picks += 1;
                     }
-                } else {
-                    const b_w = @max(1e-4, e.beta[p]);
-                    const score = (viol * viol) / b_w;
-                    if (leave_p == none or score > best_score or (score == best_score and col < best_col)) {
-                        leave_p = p;
-                        leave_sp = sp;
-                        leave_delta = viol;
-                        best_score = score;
-                        best_col = col;
+                }
+            } else {
+                var best_score: f64 = -1.0;
+                var best_col: usize = none;
+                for (0..e.m) |p| {
+                    const col = e.basis[p];
+                    const zv = e.z_b[p];
+                    if (!std.math.isFinite(zv)) return error.Singular;
+                    var sp: f64 = 0.0;
+                    var viol: f64 = 0.0;
+                    if (std.math.isFinite(e.lo[col]) and zv < e.lo[col] - e.primal_tol) {
+                        sp = 1.0;
+                        viol = e.lo[col] - zv;
+                    } else if (std.math.isFinite(e.hi[col]) and zv > e.hi[col] + e.primal_tol) {
+                        sp = -1.0;
+                        viol = zv - e.hi[col];
+                    } else {
+                        continue;
+                    }
+                    if (use_bland) {
+                        if (leave_p == none or col < best_col) {
+                            leave_p = p;
+                            leave_sp = sp;
+                            leave_delta = viol;
+                            best_col = col;
+                        }
+                    } else {
+                        const b_w = @max(1e-4, e.beta[p]);
+                        const score = (viol * viol) / b_w;
+                        if (leave_p == none or score > best_score or (score == best_score and col < best_col)) {
+                            leave_p = p;
+                            leave_sp = sp;
+                            leave_delta = viol;
+                            best_score = score;
+                            best_col = col;
+                        }
                     }
                 }
             }
@@ -4686,19 +5082,25 @@ const DualEngine = struct {
                 if (e.lu.updateCount() > 0) {
                     if (opts.use_forrest_tomlin) e.stats.ft_refactors += 1;
                     try e.refactorize();
-                    var any_viol = false;
-                    for (0..e.m) |p| {
-                        const col = e.basis[p];
-                        const zv = e.z_b[p];
-                        if ((std.math.isFinite(e.lo[col]) and zv < e.lo[col] - e.primal_tol) or
-                            (std.math.isFinite(e.hi[col]) and zv > e.hi[col] + e.primal_tol))
-                        {
-                            any_viol = true;
-                            break;
+                    if (hyper) {
+                        try e.rebuildInfeasHeap();
+                        if (e.infeas_len > 0) continue;
+                    } else {
+                        var any_viol = false;
+                        for (0..e.m) |p| {
+                            const col = e.basis[p];
+                            const zv = e.z_b[p];
+                            if ((std.math.isFinite(e.lo[col]) and zv < e.lo[col] - e.primal_tol) or
+                                (std.math.isFinite(e.hi[col]) and zv > e.hi[col] + e.primal_tol))
+                            {
+                                any_viol = true;
+                                break;
+                            }
                         }
+                        if (any_viol) continue;
                     }
-                    if (any_viol) continue;
                 }
+                e.syncBasicZ();
                 return .optimal;
             }
 
@@ -4707,7 +5109,6 @@ const DualEngine = struct {
                 e.farkas_valid = false;
             }
 
-            const hyper = opts.use_hyper_sparse;
             var rho_nz: []usize = &.{};
             var clear_rho = hyper;
             defer if (clear_rho) clearSparse(e.rho_buf, rho_nz);
@@ -4749,6 +5150,7 @@ const DualEngine = struct {
                 if (e.lu.updateCount() > 0) {
                     if (opts.use_forrest_tomlin) e.stats.ft_refactors += 1;
                     try e.refactorize();
+                    if (hyper) try e.rebuildInfeasHeap();
                     continue;
                 }
                 return error.Singular;
@@ -4762,13 +5164,14 @@ const DualEngine = struct {
             }
 
             if (hyper) {
-                try e.computeSparseAlphaFromNz(rho_nz);
+                e.computeSparseAlphaFromNz(rho_nz);
             } else {
-                try e.computeSparseAlpha();
+                e.computeSparseAlpha();
             }
 
-            e.cands.clearRetainingCapacity();
-            for (e.alpha_nz.items) |j| {
+            const alpha_nz = e.alpha_nz_buf[0..e.alpha_nz_len];
+            var cands_len: usize = 0;
+            for (alpha_nz) |j| {
                 const st = e.col_status[j];
                 if (st == .basic or st == .fixed) continue;
                 const aj = e.alpha_val[j];
@@ -4814,21 +5217,24 @@ const DualEngine = struct {
                     const r_strict = d_mag / abs_tau;
                     const r_relaxed = (d_mag + e.dual_tol) / abs_tau;
                     if (!std.math.isFinite(r_strict) or !std.math.isFinite(r_relaxed)) continue;
-                    try e.cands.append(e.g, .{
+                    e.cands_buf[cands_len] = .{
                         .col = j,
                         .ratio_strict = r_strict,
                         .ratio_relaxed = r_relaxed,
                         .abs_tau = abs_tau,
+                        .d_mag = d_mag,
                         .flip_delta = flip_delta,
                         .can_flip = can_flip,
-                    });
+                    };
+                    cands_len += 1;
                 }
             }
 
-            if (e.cands.items.len == 0) {
+            if (cands_len == 0) {
                 if (e.lu.updateCount() > 0) {
                     if (opts.use_forrest_tomlin) e.stats.ft_refactors += 1;
                     try e.refactorize();
+                    if (hyper) try e.rebuildInfeasHeap();
                     continue;
                 }
                 e.farkas_s_p = leave_sp;
@@ -4837,57 +5243,300 @@ const DualEngine = struct {
                 return .infeasible;
             }
 
-            std.mem.sort(RatioCand, e.cands.items, {}, ratioCandLess);
+            const cands = e.cands_buf[0..cands_len];
+            const leaving_col = e.basis[leave_p];
 
-            var k_stop: usize = 0;
-            if (opts.use_bfrt and !use_bland) {
-                var rem_slope = leave_delta;
-                while (k_stop < e.cands.items.len) {
-                    const c = e.cands.items[k_stop];
-                    if (c.can_flip and std.math.isFinite(c.flip_delta) and rem_slope - c.flip_delta > e.primal_tol) {
-                        rem_slope -= c.flip_delta;
-                        k_stop += 1;
-                    } else {
-                        break;
+            // Ratio test:
+            // - !use_bfrt or use_bland: O(K) zero-sort Harris / Bland selection.
+            // - use_bfrt and !use_bland: Koberstein Two-Pass Harris Long-Step BFRT
+            //   with pure zero-cost bound-flipping steps (no basis change!) +
+            //   O(K) zero-sort fast path + O(K + k_flip log K) in-place Floyd min-heap!
+            var enter_cand: RatioCand = undefined;
+            var flip_start: usize = cands_len;
+
+            if (use_bland) {
+                var min_r = cands[0].ratio_strict;
+                for (cands[1..]) |c| {
+                    if (c.ratio_strict < min_r) min_r = c.ratio_strict;
+                }
+                var best_enter_col: usize = none;
+                for (cands) |c| {
+                    if (c.ratio_strict <= min_r + 1e-14) {
+                        if (best_enter_col == none or c.col < best_enter_col) {
+                            best_enter_col = c.col;
+                            enter_cand = c;
+                        }
                     }
                 }
-                if (k_stop == e.cands.items.len) {
-                    k_stop = e.cands.items.len - 1;
+            } else if (!opts.use_bfrt) {
+                var theta_max = cands[0].ratio_relaxed;
+                for (cands[1..]) |c| {
+                    if (c.ratio_relaxed < theta_max) theta_max = c.ratio_relaxed;
                 }
-            }
-
-            var theta_max: f64 = std.math.inf(f64);
-            for (e.cands.items[k_stop..]) |c| {
-                theta_max = @min(theta_max, c.ratio_relaxed);
-            }
-
-            var enter_idx: usize = k_stop;
-            if (use_bland) {
-                const min_r = e.cands.items[k_stop].ratio_strict;
-                var best_enter_col = e.cands.items[k_stop].col;
-                for (e.cands.items[k_stop..], k_stop..) |c, idx| {
-                    if (c.ratio_strict > min_r + 1e-14) break;
-                    if (c.col < best_enter_col) {
-                        best_enter_col = c.col;
-                        enter_idx = idx;
+                var best_piv: f64 = -1.0;
+                var best_enter_col: usize = none;
+                for (cands) |c| {
+                    if (c.ratio_strict <= theta_max) {
+                        if (best_enter_col == none or c.abs_tau > best_piv or
+                            (c.abs_tau == best_piv and c.col < best_enter_col))
+                        {
+                            best_piv = c.abs_tau;
+                            best_enter_col = c.col;
+                            enter_cand = c;
+                        }
                     }
                 }
             } else {
-                var best_piv = e.cands.items[k_stop].abs_tau;
-                var best_enter_col = e.cands.items[k_stop].col;
-                for (e.cands.items[k_stop..], k_stop..) |c, idx| {
-                    if (c.ratio_strict > theta_max) break;
-                    if (c.abs_tau > best_piv * (1.0 + 1e-12) or
-                        (@abs(c.abs_tau - best_piv) <= 1e-12 * best_piv and c.col < best_enter_col))
-                    {
-                        best_piv = c.abs_tau;
-                        best_enter_col = c.col;
-                        enter_idx = idx;
+                // Step B0: single O(K) pass for min-relaxed candidate.
+                var min_rel_idx: usize = 0;
+                for (cands[1..], 1..) |c, idx| {
+                    if (ratioRelaxedLess(c, cands[min_rel_idx])) min_rel_idx = idx;
+                }
+                const c0 = cands[min_rel_idx];
+
+                const allow_pure_flip = !is_phase1 and degenerate_streak < 8;
+
+                if (!c0.can_flip or !std.math.isFinite(c0.flip_delta) or
+                    leave_delta - c0.flip_delta <= e.primal_tol)
+                {
+                    // Check single-column pure zero-cost bound-flipping step (ZERO basis change!).
+                    var did_pure = false;
+                    if (allow_pure_flip and c0.can_flip and std.math.isFinite(c0.flip_delta) and c0.d_mag <= e.dual_tol) {
+                        const z_pred = e.z_b[leave_p] + leave_sp * c0.flip_delta;
+                        const lo_ok = !std.math.isFinite(e.lo[leaving_col]) or z_pred >= e.lo[leaving_col] - e.primal_tol;
+                        const hi_ok = !std.math.isFinite(e.hi[leaving_col]) or z_pred <= e.hi[leaving_col] + e.primal_tol;
+                        if (lo_ok and hi_ok) {
+                            const one_col = [_]usize{c0.col};
+                            e.computeFlipDz(hyper, &one_col, &flip_rhs_nz, &flip_dz_nz);
+                            var dz_finite = true;
+                            if (hyper) {
+                                for (flip_dz_nz) |i| {
+                                    if (!std.math.isFinite(e.flip_dz[i])) {
+                                        dz_finite = false;
+                                        break;
+                                    }
+                                }
+                            } else {
+                                for (0..e.m) |i| {
+                                    if (!std.math.isFinite(e.flip_dz[i])) {
+                                        dz_finite = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            const z_actual = e.z_b[leave_p] + e.flip_dz[leave_p];
+                            const act_ok = dz_finite and std.math.isFinite(z_actual) and
+                                (!std.math.isFinite(e.lo[leaving_col]) or z_actual >= e.lo[leaving_col] - e.primal_tol) and
+                                (!std.math.isFinite(e.hi[leaving_col]) or z_actual <= e.hi[leaving_col] + e.primal_tol);
+                            if (act_ok) {
+                                const fj = c0.col;
+                                if (e.col_status[fj] == .at_lower) {
+                                    e.col_status[fj] = .at_upper;
+                                    e.z[fj] = e.hi[fj];
+                                } else {
+                                    e.col_status[fj] = .at_lower;
+                                    e.z[fj] = e.lo[fj];
+                                }
+                                if (hyper) {
+                                    for (flip_dz_nz) |i| e.z_b[i] += e.flip_dz[i];
+                                    try e.flushDirtyRows(flip_dz_nz, &.{}, leave_p);
+                                } else {
+                                    for (0..e.m) |i| e.z_b[i] += e.flip_dz[i];
+                                }
+                                e.stats.bfrt_flips += 1;
+                                e.stats.bfrt_pure_flips += 1;
+                                degenerate_streak += 1;
+                                e.iterations += 1;
+                                total_local_pivots += 1;
+                                did_pure = true;
+                            } else {
+                                if (hyper) {
+                                    clearSparse(e.flip_rhs, flip_rhs_nz);
+                                    flip_rhs_nz = &.{};
+                                    clearSparse(e.flip_dz, flip_dz_nz);
+                                    flip_dz_nz = &.{};
+                                }
+                                if (e.lu.updateCount() > 0) {
+                                    if (opts.use_forrest_tomlin) e.stats.ft_refactors += 1;
+                                    try e.refactorize();
+                                    if (hyper) try e.rebuildInfeasHeap();
+                                    continue;
+                                }
+                            }
+                        }
                     }
+                    if (did_pure) continue;
+
+                    // Zero-sort O(K) Pass 2 directly on `cands`.
+                    var theta_max = cands[0].ratio_relaxed;
+                    for (cands[1..]) |c| {
+                        if (c.ratio_relaxed < theta_max) theta_max = c.ratio_relaxed;
+                    }
+                    var best_piv: f64 = -1.0;
+                    var best_enter_col: usize = none;
+                    for (cands) |c| {
+                        if (c.ratio_strict <= theta_max) {
+                            if (best_enter_col == none or c.abs_tau > best_piv or
+                                (c.abs_tau == best_piv and c.col < best_enter_col))
+                            {
+                                best_piv = c.abs_tau;
+                                best_enter_col = c.col;
+                                enter_cand = c;
+                            }
+                        }
+                    }
+                } else {
+                    // Step B1: Floyd bottom-up min-heapify O(K) + pop long-step flips O(k_flip log K).
+                    if (cands_len > 1) {
+                        var h_i = cands_len >> 1;
+                        while (h_i > 0) {
+                            h_i -= 1;
+                            ratioHeapSiftDown(cands, h_i, cands_len);
+                        }
+                    }
+                    var heap_len = cands_len;
+                    var rem_slope = leave_delta;
+                    var all_popped_zero_cost = true;
+                    while (heap_len > 1) {
+                        const top = cands[0];
+                        if (top.can_flip and std.math.isFinite(top.flip_delta) and
+                            rem_slope - top.flip_delta > e.primal_tol)
+                        {
+                            rem_slope -= top.flip_delta;
+                            if (top.d_mag > e.dual_tol) all_popped_zero_cost = false;
+                            heap_len -= 1;
+                            cands[0] = cands[heap_len];
+                            cands[heap_len] = top;
+                            ratioHeapSiftDown(cands, 0, heap_len);
+                        } else {
+                            break;
+                        }
+                    }
+
+                    // Check multi-column pure zero-cost bound-flipping step (ZERO basis change!).
+                    var did_pure = false;
+                    const stop_c = cands[0];
+                    if (allow_pure_flip and all_popped_zero_cost and
+                        stop_c.can_flip and std.math.isFinite(stop_c.flip_delta) and stop_c.d_mag <= e.dual_tol)
+                    {
+                        const total_flip_delta = (leave_delta - rem_slope) + stop_c.flip_delta;
+                        const z_pred = e.z_b[leave_p] + leave_sp * total_flip_delta;
+                        const lo_ok = !std.math.isFinite(e.lo[leaving_col]) or z_pred >= e.lo[leaving_col] - e.primal_tol;
+                        const hi_ok = !std.math.isFinite(e.hi[leaving_col]) or z_pred <= e.hi[leaving_col] + e.primal_tol;
+                        if (lo_ok and hi_ok) {
+                            var pf_len: usize = 0;
+                            var p_idx = cands_len;
+                            while (p_idx > heap_len) {
+                                p_idx -= 1;
+                                e.alpha_nz_buf[pf_len] = cands[p_idx].col;
+                                pf_len += 1;
+                            }
+                            e.alpha_nz_buf[pf_len] = stop_c.col;
+                            pf_len += 1;
+
+                            const pf_cols = e.alpha_nz_buf[0..pf_len];
+                            e.computeFlipDz(hyper, pf_cols, &flip_rhs_nz, &flip_dz_nz);
+                            var dz_finite = true;
+                            if (hyper) {
+                                for (flip_dz_nz) |i| {
+                                    if (!std.math.isFinite(e.flip_dz[i])) {
+                                        dz_finite = false;
+                                        break;
+                                    }
+                                }
+                            } else {
+                                for (0..e.m) |i| {
+                                    if (!std.math.isFinite(e.flip_dz[i])) {
+                                        dz_finite = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            const z_actual = e.z_b[leave_p] + e.flip_dz[leave_p];
+                            const act_ok = dz_finite and std.math.isFinite(z_actual) and
+                                (!std.math.isFinite(e.lo[leaving_col]) or z_actual >= e.lo[leaving_col] - e.primal_tol) and
+                                (!std.math.isFinite(e.hi[leaving_col]) or z_actual <= e.hi[leaving_col] + e.primal_tol);
+                            if (act_ok) {
+                                for (pf_cols) |fj| {
+                                    if (e.col_status[fj] == .at_lower) {
+                                        e.col_status[fj] = .at_upper;
+                                        e.z[fj] = e.hi[fj];
+                                    } else {
+                                        e.col_status[fj] = .at_lower;
+                                        e.z[fj] = e.lo[fj];
+                                    }
+                                }
+                                if (hyper) {
+                                    for (flip_dz_nz) |i| e.z_b[i] += e.flip_dz[i];
+                                    try e.flushDirtyRows(flip_dz_nz, &.{}, leave_p);
+                                } else {
+                                    for (0..e.m) |i| e.z_b[i] += e.flip_dz[i];
+                                }
+                                e.stats.bfrt_flips += pf_len;
+                                e.stats.bfrt_pure_flips += 1;
+                                degenerate_streak += 1;
+                                e.iterations += 1;
+                                total_local_pivots += 1;
+                                did_pure = true;
+                            } else {
+                                if (hyper) {
+                                    clearSparse(e.flip_rhs, flip_rhs_nz);
+                                    flip_rhs_nz = &.{};
+                                    clearSparse(e.flip_dz, flip_dz_nz);
+                                    flip_dz_nz = &.{};
+                                }
+                                if (e.lu.updateCount() > 0) {
+                                    if (opts.use_forrest_tomlin) e.stats.ft_refactors += 1;
+                                    try e.refactorize();
+                                    if (hyper) try e.rebuildInfeasHeap();
+                                    continue;
+                                }
+                                // Restore alpha_nz since we used alpha_nz_buf temporarily.
+                                if (hyper) e.computeSparseAlphaFromNz(rho_nz) else e.computeSparseAlpha();
+                            }
+                        }
+                    }
+                    if (did_pure) continue;
+
+                    // Pass 2: exact minimum ratio_relaxed over unflipped candidates.
+                    var theta_max = cands[0].ratio_relaxed;
+                    for (cands[1..heap_len]) |c| {
+                        if (c.ratio_relaxed < theta_max) theta_max = c.ratio_relaxed;
+                    }
+                    var best_piv: f64 = -1.0;
+                    var best_enter_col: usize = none;
+                    for (cands[0..heap_len]) |c| {
+                        if (c.ratio_strict <= theta_max) {
+                            if (best_enter_col == none or c.abs_tau > best_piv or
+                                (c.abs_tau == best_piv and c.col < best_enter_col))
+                            {
+                                best_piv = c.abs_tau;
+                                best_enter_col = c.col;
+                                enter_cand = c;
+                            }
+                        }
+                    }
+
+                    // Commit ONLY tentative flips with ratio_strict <= enter_cand.ratio_strict
+                    // (exact dual feasibility at opposite bound!) compacted safely at the tail
+                    // of cands (write_idx >= p_idx always holds => zero overlap!).
+                    const theta_enter = enter_cand.ratio_strict;
+                    var write_idx = cands_len;
+                    var p_idx = cands_len;
+                    while (p_idx > heap_len) {
+                        p_idx -= 1;
+                        const fc = cands[p_idx];
+                        if (fc.ratio_strict <= theta_enter) {
+                            write_idx -= 1;
+                            cands[write_idx] = fc;
+                        }
+                    }
+                    // Reverse tail so cands[write_idx..cands_len] is in exact canonical pop order.
+                    std.mem.reverse(RatioCand, cands[write_idx..cands_len]);
+                    flip_start = write_idx;
                 }
             }
 
-            const enter_cand = e.cands.items[enter_idx];
             const j_enter = enter_cand.col;
             const alpha_enter = e.alpha_val[j_enter];
 
@@ -4915,12 +5564,14 @@ const DualEngine = struct {
                 if (e.lu.updateCount() > 0) {
                     if (opts.use_forrest_tomlin) e.stats.ft_refactors += 1;
                     try e.refactorize();
+                    if (hyper) try e.rebuildInfeasHeap();
                     continue;
                 }
                 return error.Singular;
             }
 
-            if (k_stop > 0) {
+            const flip_slice = cands[flip_start..cands_len];
+            if (flip_slice.len > 0) {
                 if (hyper) {
                     if (e.flip_stamp == std.math.maxInt(u32)) {
                         @memset(e.flip_mark, 0);
@@ -4930,7 +5581,7 @@ const DualEngine = struct {
                     }
                     const fstp = e.flip_stamp;
                     var flen: usize = 0;
-                    for (e.cands.items[0..k_stop]) |fc| {
+                    for (flip_slice) |fc| {
                         const fj = fc.col;
                         const delta_z = if (e.col_status[fj] == .at_lower)
                             (e.hi[fj] - e.lo[fj])
@@ -4960,7 +5611,7 @@ const DualEngine = struct {
                     flip_dz_nz = e.lu.ftranSparse(flip_rhs_nz, e.flip_rhs, e.flip_dz, e.flip_dz_nz_buf, e.stats);
                 } else {
                     @memset(e.flip_rhs, 0.0);
-                    for (e.cands.items[0..k_stop]) |fc| {
+                    for (flip_slice) |fc| {
                         const fj = fc.col;
                         const delta_z = if (e.col_status[fj] == .at_lower)
                             (e.hi[fj] - e.lo[fj])
@@ -4999,6 +5650,7 @@ const DualEngine = struct {
                         if (e.lu.updateCount() > 0) {
                             e.stats.ft_refactors += 1;
                             try e.refactorize();
+                            if (hyper) try e.rebuildInfeasHeap();
                             continue;
                         }
                         ft_need_immediate_refactor = true;
@@ -5015,6 +5667,7 @@ const DualEngine = struct {
                     error.Singular, error.DimensionMismatch => {
                         if (e.lu.updateCount() > 0) {
                             try e.refactorize();
+                            if (hyper) try e.rebuildInfeasHeap();
                             continue;
                         }
                         return error.Singular;
@@ -5022,8 +5675,8 @@ const DualEngine = struct {
                 };
             }
 
-            if (k_stop > 0) {
-                for (e.cands.items[0..k_stop]) |fc| {
+            if (flip_slice.len > 0) {
+                for (flip_slice) |fc| {
                     const fj = fc.col;
                     if (e.col_status[fj] == .at_lower) {
                         e.col_status[fj] = .at_upper;
@@ -5036,17 +5689,15 @@ const DualEngine = struct {
                 if (hyper) {
                     for (flip_dz_nz) |i| {
                         e.z_b[i] += e.flip_dz[i];
-                        e.z[e.basis[i]] = e.z_b[i];
                     }
                 } else {
                     for (0..e.m) |i| {
                         e.z_b[i] += e.flip_dz[i];
                     }
                 }
-                e.stats.bfrt_flips += k_stop;
+                e.stats.bfrt_flips += flip_slice.len;
             }
 
-            const leaving_col = e.basis[leave_p];
             const target_leave = if (leave_sp > 0.0) e.lo[leaving_col] else e.hi[leaving_col];
             const delta_enter = (e.z_b[leave_p] - target_leave) / piv;
             const z_enter_new = e.z[j_enter] + delta_enter;
@@ -5057,7 +5708,6 @@ const DualEngine = struct {
                         const di = e.d_col[i];
                         if (di != 0.0) {
                             e.z_b[i] -= delta_enter * di;
-                            e.z[e.basis[i]] = e.z_b[i];
                         }
                     }
                 }
@@ -5067,7 +5717,6 @@ const DualEngine = struct {
                         const di = e.d_col[i];
                         if (di != 0.0) {
                             e.z_b[i] -= delta_enter * di;
-                            e.z[e.basis[i]] = e.z_b[i];
                         }
                     }
                 }
@@ -5102,7 +5751,8 @@ const DualEngine = struct {
                         if (ri != 0.0) e.pi[i] -= theta_signed * ri;
                     }
                 }
-                for (e.alpha_nz.items) |k| {
+                const alpha_nz_post = e.alpha_nz_buf[0..e.alpha_nz_len];
+                for (alpha_nz_post) |k| {
                     if (e.col_status[k] == .basic) continue;
                     e.d[k] += theta_signed * e.alpha_val[k];
                 }
@@ -5156,7 +5806,7 @@ const DualEngine = struct {
                 if (cancel_hit) e.dse_drift_count += 1;
             }
 
-            if (@abs(theta_signed) <= 1e-12 and k_stop == 0) {
+            if (@abs(theta_signed) <= 1e-12 and flip_slice.len == 0) {
                 degenerate_streak += 1;
             } else {
                 degenerate_streak = 0;
@@ -5170,19 +5820,32 @@ const DualEngine = struct {
                 e.stats.phase2_pivots += 1;
             }
 
+            var heap_dirty = true;
             if (ft_need_immediate_refactor or
                 e.lu.updateCount() >= e.max_updates or
                 (opts.use_forrest_tomlin and e.lu.needsGrowthRefactor()))
             {
                 if (opts.use_forrest_tomlin) e.stats.ft_refactors += 1;
                 try e.refactorize();
+                if (hyper) {
+                    try e.rebuildInfeasHeap();
+                    heap_dirty = false;
+                }
             }
-            if (do_dse and (e.dse_drift_count >= 16 or
-                (opts.dse_refresh_interval > 0 and e.dse_pivots_since_refresh >= opts.dse_refresh_interval)))
-            {
+            const need_dse_refresh = do_dse and (e.dse_drift_count >= 16 or
+                (e.m <= 256 and opts.dse_refresh_interval > 0 and e.dse_pivots_since_refresh >= opts.dse_refresh_interval));
+            if (need_dse_refresh) {
                 e.refreshDseWeights();
+                if (hyper) {
+                    try e.rebuildInfeasHeap();
+                    heap_dirty = false;
+                }
+            }
+            if (hyper and heap_dirty) {
+                try e.flushDirtyRows(d_nz, if (flip_slice.len > 0) flip_dz_nz else &.{}, leave_p);
             }
         }
+        e.syncBasicZ();
         return .iteration_limit;
     }
 
@@ -6870,8 +7533,9 @@ fn trySolveWithExactPresolve(
     start: i128,
     guard: *ClockGuard,
     stats: *Stats,
-) error{ OutOfMemory, SourceMutated, NonFinite, NotLinear, InvalidModel, InvalidCertificate, InvalidTerm, UnrepresentableCoefficient, NumericOverflow, DimensionMismatch, InvalidBasis, DimensionOverflow, InvalidMatrix, Singular }!?Solution {
+) error{ OutOfMemory, SourceMutated, NonFinite, NotLinear, InvalidModel, InvalidCertificate, InvalidTerm, UnrepresentableCoefficient, NumericOverflow, DimensionMismatch, InvalidBasis, DimensionOverflow, InvalidMatrix, Singular, UncertifiedSolution }!?Solution {
     if (!guard.check()) return error.SourceMutated;
+    if (guard.observer.expired) return error.UncertifiedSolution;
 
     var pre_opts = opts.exact_presolve_options;
     pre_opts.relax_integrality = true;
@@ -6887,6 +7551,7 @@ fn trySolveWithExactPresolve(
     defer pre.deinit();
 
     if (!guard.check()) return error.SourceMutated;
+    if (guard.observer.expired) return error.UncertifiedSolution;
     if (pre.status == .unchanged) return null;
 
     stats.presolve_applied = true;
@@ -6978,6 +7643,7 @@ fn trySolveWithExactPresolve(
         if (!red_has_direct) {
             var red_opts = opts;
             red_opts.exact_presolve = false;
+            red_opts.exact_presolve_options.clock = null;
             var red_stats = Stats{};
             var eng_opt: ?DualEngine = DualEngine.init(g, &pre.reduced, null, red_opts, &red_stats) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
@@ -7009,6 +7675,7 @@ fn trySolveWithExactPresolve(
                     break :blk_r p2;
                 };
                 if (!guard.check()) return error.SourceMutated;
+                if (guard.observer.expired) return error.UncertifiedSolution;
                 if (d_res == .optimal) {
                     tried_fast_opt = true;
                     fast_opt_iters = red_stats.phase1_pivots + red_stats.phase2_pivots;
@@ -7142,8 +7809,17 @@ fn trySolveWithExactPresolve(
     // with exact_presolve disabled, then postsolve & certify on the ORIGINAL model `src_snap`.
     var red_opts = opts;
     red_opts.exact_presolve = false;
+    red_opts.exact_presolve_options.clock = null;
     var red_stats = Stats{};
+    if (!guard.check()) return error.SourceMutated;
+    if (guard.observer.expired) return error.UncertifiedSolution;
     var red_sol = solveLp(g, &pre.reduced, red_opts, &red_stats) catch |err| switch (err) {
+        error.UncertifiedSolution => {
+            if (!guard.check()) return error.SourceMutated;
+            if (guard.observer.expired) return error.UncertifiedSolution;
+            stats.presolve_fallbacks += 1;
+            return null;
+        },
         error.OutOfMemory => return error.OutOfMemory,
         error.SourceMutated => return error.SourceMutated,
         else => {
@@ -7495,6 +8171,7 @@ fn solveInternal(
     stats: *Stats,
 ) !Solution {
     if (!guard.check()) return error.SourceMutated;
+    if (guard.observer.expired) return error.UncertifiedSolution;
 
     const n_orig = src_snap.variables.items.len;
     const m_orig = src_snap.constraints.items.len;
@@ -7711,6 +8388,8 @@ fn solveInternal(
         }
     }
 
+    if (!guard.check()) return error.SourceMutated;
+    if (guard.observer.expired) return error.UncertifiedSolution;
     var engine = try DualEngine.init(g, src_snap, warm_basis, opts, stats);
     defer engine.deinit();
 
@@ -7793,6 +8472,8 @@ fn solveInternal(
     }
 
     if (!guard.check()) return error.SourceMutated;
+    // A deadline is terminal; do not run an unbudgeted cold fallback afterwards.
+    if (guard.observer.expired) return error.UncertifiedSolution;
 
     var can = try src_snap.canonical();
     var can_owned = true;
@@ -8020,6 +8701,7 @@ fn coldFallback(
     stats: *Stats,
 ) !Solution {
     if (!guard.check()) return error.SourceMutated;
+    if (guard.observer.expired) return error.UncertifiedSolution;
     stats.used_cold_fallback = true;
     const verify_tol = 100.0 * opts.tolerance;
 
@@ -8217,6 +8899,38 @@ fn solveWithOptionalWarm(
 ) !Solution {
     @setFloatMode(.strict);
     var local_stats = Stats{ .calls = 1 };
+    if (options.clock) |c| {
+        if (GuardedClock.upstream(c)) |parent| {
+            parent.sync();
+            if (parent.mutated) {
+                local_stats.rejected_source += 1;
+                if (stats_out) |sp| mergeStats(sp, local_stats);
+                return error.SourceMutated;
+            }
+            if (parent.stopped) {
+                if (stats_out) |sp| mergeStats(sp, local_stats);
+                return error.UncertifiedSolution;
+            }
+        }
+    }
+    if (options.exact_presolve_options.clock) |c| {
+        if (GuardedClock.upstream(c)) |parent| {
+            parent.sync();
+            if (parent.mutated) {
+                local_stats.rejected_source += 1;
+                if (stats_out) |sp| mergeStats(sp, local_stats);
+                return error.SourceMutated;
+            }
+            const same_as_main = if (options.clock) |mc|
+                GuardedClock.sameDeadline(mc, c)
+            else
+                true;
+            if (same_as_main and parent.stopped) {
+                if (stats_out) |sp| mergeStats(sp, local_stats);
+                return error.UncertifiedSolution;
+            }
+        }
+    }
 
     validateOptions(options) catch |err| {
         local_stats.rejected_source += 1;
@@ -8294,14 +9008,57 @@ fn solveWithOptionalWarm(
         };
     }
 
+    const main_clock: ?Clock = options.clock orelse if (options.exact_presolve_options.clock) |c|
+        Clock{ .context = c.context, .now = c.now }
+    else
+        null;
+    const main_upstream = if (main_clock) |c| GuardedClock.upstream(c) else null;
     var guard = ClockGuard{
         .original = m,
         .snapshot = &guard_snap,
-        .clock = options.clock,
+        .clock = main_clock,
+        .observer = ObserverLatch.linkShared(main_upstream, options.max_time_ns),
+    };
+    var wrapped = GuardedClock{
+        .inner = if (main_clock) |c| .{ .context = c.context, .now = c.now } else null,
+        .observer = &guard.observer,
+        .validation_context = &guard,
+        .validate = ClockGuard.validate,
+    };
+    const pre_upstream = if (options.exact_presolve_options.clock) |c| GuardedClock.upstream(c) else null;
+    const pre_shares_deadline = if (options.exact_presolve_options.clock) |c|
+        GuardedClock.sameDeadline(main_clock.?, c)
+    else
+        true;
+    var pre_observer = ObserverLatch{
+        .budget_ns = options.exact_presolve_options.max_time_ns,
+        .source_parent = &guard.observer,
+        // Distinct timestamp domains share source rejection, not stage expiry.
+        .deadline_parent = if (pre_shares_deadline) &guard.observer else pre_upstream,
+    };
+    var pre_wrapped = GuardedClock{
+        .inner = if (options.exact_presolve_options.clock) |c| .{ .context = c.context, .now = c.now } else null,
+        .observer = &pre_observer,
+        .validation_context = &guard,
+        .validate = ClockGuard.validate,
     };
     var guarded_opts = options;
-    if (options.clock != null) {
-        guarded_opts.clock = .{ .context = &guard, .now = ClockGuard.now };
+    if (main_clock != null) guarded_opts.clock = .{ .context = &wrapped, .now = GuardedClock.now };
+    if (options.exact_presolve_options.clock) |c| {
+        if (pre_shares_deadline) {
+            if (options.exact_presolve_options.max_time_ns) |budget| {
+                guard.observer.budget_ns = @min(guard.observer.budget_ns orelse budget, budget);
+            }
+        }
+        if (main_clock.?.context == c.context and main_clock.?.now == c.now) {
+            guarded_opts.exact_presolve_options.clock = .{ .context = &wrapped, .now = GuardedClock.now };
+        } else {
+            pre_wrapped.deadline_clock = &wrapped;
+            guarded_opts.exact_presolve_options.clock = .{ .context = &pre_wrapped, .now = GuardedClock.now };
+        }
+    } else if (main_clock != null) {
+        // Even presolve's own scheduling observations authenticate the outer model.
+        guarded_opts.exact_presolve_options.clock = .{ .context = &wrapped, .now = GuardedClock.now };
     }
 
     const start = stamp(guarded_opts);
@@ -8316,13 +9073,14 @@ fn solveWithOptionalWarm(
         &guard,
         &local_stats,
     ) catch |err| {
+        // The error is already known: never call caller code to time cleanup.
+        guard.observer.stop();
+        local_stats.solve_ns = guard.observer.elapsed(start);
         if (err == error.SourceMutated or !guard.check()) {
             local_stats.rejected_source += 1;
-            local_stats.solve_ns = elapsed(guarded_opts, start);
             if (stats_out) |sp| mergeStats(sp, local_stats);
             return error.SourceMutated;
         }
-        local_stats.solve_ns = elapsed(guarded_opts, start);
         if (stats_out) |sp| mergeStats(sp, local_stats);
         return err;
     };
@@ -8336,6 +9094,11 @@ fn solveWithOptionalWarm(
         return error.SourceMutated;
     }
 
+    if (guard.observer.expired) {
+        local_stats.certified = 0;
+        if (stats_out) |sp| mergeStats(sp, local_stats);
+        return error.UncertifiedSolution;
+    }
     sol.stats = local_stats;
     if (stats_out) |sp| mergeStats(sp, local_stats);
     return sol;
@@ -8612,4 +9375,75 @@ test "dual_simplex v0.2.5 Gilbert-Peierls hyper-sparse FTRAN/BTRAN bit-for-bit p
     };
     try H.runParity(std.testing.allocator);
     try std.testing.checkAllAllocationFailures(std.testing.allocator, H.runParity, .{});
+}
+
+test "dual_simplex BFRT Floyd heap matches canonical Harris breakpoint order for n>64" {
+    var candidates: [257]RatioCand = undefined;
+    for (&candidates, 0..) |*c, j| {
+        c.* = .{
+            .col = j,
+            .ratio_strict = @as(f64, @floatFromInt(j % 11)) / 8,
+            .ratio_relaxed = @as(f64, @floatFromInt((j * 7) % 13)) / 4 + 1e-8,
+            .abs_tau = @as(f64, @floatFromInt(j % 7 + 1)),
+            .d_mag = if (j % 3 == 0) 0 else 1,
+            .flip_delta = @as(f64, @floatFromInt(j % 5 + 1)),
+            .can_flip = j % 2 == 0,
+        };
+    }
+    var sorted = candidates;
+    const H = struct {
+        fn less(_: void, a: RatioCand, b: RatioCand) bool {
+            return ratioRelaxedLess(a, b);
+        }
+    };
+    std.mem.sort(RatioCand, &sorted, {}, H.less);
+    var i = candidates.len >> 1;
+    while (i > 0) {
+        i -= 1;
+        ratioHeapSiftDown(&candidates, i, candidates.len);
+    }
+    var len = candidates.len;
+    for (sorted) |expected| {
+        try std.testing.expectEqual(expected.col, candidates[0].col);
+        len -= 1;
+        if (len == 0) break;
+        candidates[0] = candidates[len];
+        ratioHeapSiftDown(&candidates, 0, len);
+    }
+}
+
+test "dual_simplex ClockGuard suppresses callbacks even in defer and errdefer after latching" {
+    const C = struct {
+        ticks: usize = 0,
+        fn now(ctx: *anyopaque) i128 {
+            const c: *@This() = @ptrCast(@alignCast(ctx));
+            c.ticks += 1;
+            return @intCast(c.ticks);
+        }
+    };
+    const H = struct {
+        fn cleanup(guard: *ClockGuard) !void {
+            defer _ = ClockGuard.now(guard);
+            errdefer _ = ClockGuard.now(guard);
+            guard.observer.stop();
+            return error.TestClockError;
+        }
+    };
+    var m = model.Model.init(std.testing.allocator);
+    defer m.deinit();
+    var c = C{};
+    var guard = ClockGuard{ .original = &m, .snapshot = &m, .clock = .{ .context = &c, .now = C.now } };
+    _ = ClockGuard.now(&guard);
+    try std.testing.expectError(error.TestClockError, H.cleanup(&guard));
+    try std.testing.expectEqual(@as(usize, 1), c.ticks);
+    var deadline = ClockGuard{
+        .original = &m,
+        .snapshot = &m,
+        .clock = .{ .context = &c, .now = C.now },
+        .observer = .{ .budget_ns = 0 },
+    };
+    _ = ClockGuard.now(&deadline);
+    try std.testing.expect(deadline.observer.expired);
+    try std.testing.expectError(error.TestClockError, H.cleanup(&deadline));
+    try std.testing.expectEqual(@as(usize, 2), c.ticks);
 }

@@ -28,6 +28,8 @@ const model = @import("model.zig");
 const simplex = @import("simplex.zig");
 const cert = @import("certificate.zig");
 const rb = @import("rational_basis.zig");
+const clock_guard = @import("clock_guard.zig");
+const GuardedClock = clock_guard.GuardedClock;
 const rp = @import("rational_presolve.zig");
 const milp = @import("milp.zig");
 const Allocator = std.mem.Allocator;
@@ -98,17 +100,11 @@ fn stamp(o: Options) i128 {
 }
 
 fn elapsed(o: Options, start: i128) u64 {
-    const subtraction = @subWithOverflow(stamp(o), start);
-    if (subtraction[1] != 0) return 0;
-    const d = subtraction[0];
-    return if (d > 0) @intCast(@min(d, std.math.maxInt(u64))) else 0;
+    return clock_guard.elapsedNs(stamp(o), start);
 }
 
 fn budgetExceeded(o: Options, start: i128) bool {
-    if (o.max_time_ns) |budget_ns| {
-        if (o.clock != null and elapsed(o, start) >= budget_ns) return true;
-    }
-    return false;
+    return GuardedClock.budgetExceeded(o.clock, o.max_time_ns, start);
 }
 
 fn magnitude(n: i128) !u128 {
@@ -1412,6 +1408,14 @@ pub fn search(
 ) !?PrimalProof {
     @setFloatMode(.strict);
     if (stats) |s| s.calls += 1;
+    if (GuardedClock.upstreamMutated(options.clock)) {
+        if (stats) |s| s.rejected_source += 1;
+        return error.SourceMutated;
+    }
+    if (GuardedClock.upstreamExpired(options.clock)) {
+        if (stats) |s| s.stopped_budget += 1;
+        return null;
+    }
 
     var orig_snap = original_model.clone(g) catch |err| {
         if (err != error.OutOfMemory) {
@@ -1512,29 +1516,49 @@ pub fn search(
         _ = try tracker.tryOffer(&orig_snap, x_lp_snap, .direct, options, stats);
 
         if (has_integer) {
+            var stage_budget_hit = false;
             // 1. Lock-guided exact rounding + greedy row repair + 1-flip polish.
-            if (options.lock_rounding and !budgetExceeded(options, start)) {
-                try runLockRounding(g, &orig_snap, &node_snap, info, x_lp_snap, has_continuous, lp_opts, options, start, stats, &tracker);
+            if (options.lock_rounding) {
+                if (budgetExceeded(options, start)) {
+                    stage_budget_hit = true;
+                } else {
+                    try runLockRounding(g, &orig_snap, &node_snap, info, x_lp_snap, has_continuous, lp_opts, options, start, stats, &tracker);
+                }
             }
 
             // 2. Lock-guided constraint-repair diving (runs when no fresh incumbent was found by lock rounding).
-            if (options.repair_diving and tracker.proof == null and !budgetExceeded(options, start)) {
-                try runRepairDiving(g, &orig_snap, &node_snap, info, x_lp_snap, has_continuous, lp_opts, options, start, stats, &tracker);
+            if (!stage_budget_hit and options.repair_diving and tracker.proof == null) {
+                if (budgetExceeded(options, start)) {
+                    stage_budget_hit = true;
+                } else {
+                    try runRepairDiving(g, &orig_snap, &node_snap, info, x_lp_snap, has_continuous, lp_opts, options, start, stats, &tracker);
+                }
             }
 
             // 3. Deterministic RINS polish when an incumbent exists.
             var rins_improved = false;
-            if (options.rins and tracker.cur_inc != null and !budgetExceeded(options, start)) {
-                const inc_snapshot = try g.dupe(f64, tracker.cur_inc.?);
-                defer g.free(inc_snapshot);
-                rins_improved = try runRinsPolish(g, &orig_snap, &node_snap, x_lp_snap, inc_snapshot, options, start, stats, &tracker);
+            if (!stage_budget_hit and options.rins and tracker.cur_inc != null) {
+                if (budgetExceeded(options, start)) {
+                    stage_budget_hit = true;
+                } else {
+                    const inc_snapshot = try g.dupe(f64, tracker.cur_inc.?);
+                    defer g.free(inc_snapshot);
+                    rins_improved = try runRinsPolish(g, &orig_snap, &node_snap, x_lp_snap, inc_snapshot, options, start, stats, &tracker);
+                }
             }
 
             // 4. Deterministic local-branching Hamming-ball polish when an incumbent exists.
-            if (options.local_branching and !rins_improved and tracker.cur_inc != null and !budgetExceeded(options, start)) {
-                const inc_snapshot = try g.dupe(f64, tracker.cur_inc.?);
-                defer g.free(inc_snapshot);
-                _ = try runLocalBranchingPolish(g, &orig_snap, &node_snap, info, inc_snapshot, options, start, stats, &tracker);
+            if (!stage_budget_hit and options.local_branching and !rins_improved and tracker.cur_inc != null) {
+                if (budgetExceeded(options, start)) {
+                    stage_budget_hit = true;
+                } else {
+                    const inc_snapshot = try g.dupe(f64, tracker.cur_inc.?);
+                    defer g.free(inc_snapshot);
+                    _ = try runLocalBranchingPolish(g, &orig_snap, &node_snap, info, inc_snapshot, options, start, stats, &tracker);
+                }
+            }
+            if (stage_budget_hit) {
+                if (stats) |s| s.stopped_budget += 1;
             }
         }
     }
@@ -1547,7 +1571,8 @@ pub fn search(
     else
         (incumbent_x == null);
 
-    if (!sameModel(&orig_snap, original_model) or
+    if (GuardedClock.upstreamMutated(options.clock) or
+        !sameModel(&orig_snap, original_model) or
         !sameModel(&node_snap, node_model) or
         !sameModel(&node_snap, &lp.source) or
         lp.status != lp_status_snap or
@@ -1558,6 +1583,10 @@ pub fn search(
         return error.SourceMutated;
     }
 
+    if (GuardedClock.upstreamExpired(options.clock)) {
+        if (stats) |s| s.stopped_budget += 1;
+        return null;
+    }
     if (tracker.proof) |*winner_ptr| {
         const v_start = stamp(options);
         const ok = winner_ptr.verify(original_model) catch |err| {
@@ -1572,7 +1601,8 @@ pub fn search(
             (if (incumbent_x) |ix| sameF64Slice(is, ix) else false)
         else
             (incumbent_x == null);
-        if (!winner_ptr.matches(original_model) or
+        if (GuardedClock.upstreamMutated(options.clock) or
+            !winner_ptr.matches(original_model) or
             !sameModel(&node_snap, node_model) or
             !sameModel(&node_snap, &lp.source) or
             lp.status != lp_status_snap or

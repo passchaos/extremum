@@ -44,7 +44,7 @@ Single-row MIR (`extremum.exact_mir`) cannot derive valid cuts when continuous l
 `extremum.exact_aggr_cuts` implements checked `i128` (`rational_basis.Rational`) exact-rational 2-row constraint aggregation followed by Marchand–Wolsey c-MIR / MIR rounding and full independent proof verification directly on the **ORIGINAL unrelaxed MILP**:
 
 1. **Exact 2-Row Aggregation**:
-   - Selects two distinct original rows `row_1 != row_2`, orientations `sign_1, sign_2 in { .upper, .lower }`, and coprime positive integer multipliers `mult_1, mult_2 > 0` (`gcd(mult_1, mult_2) == 1`, bounded by `max_mult = 12`).
+   - Selects two distinct original rows `row_1 != row_2`, orientations `sign_1, sign_2 in { .upper, .lower }`, and coprime positive integer multipliers `mult_1, mult_2 > 0` (`gcd(mult_1, mult_2) == 1`, bounded by `max_multiplier = 64`).
    - Forms the exact `Rational` aggregated row:
      $$\sum_j a_j^{\text{agg}} x_j \le b^{\text{agg}}, \qquad a_j^{\text{agg}} = m_1 a_{1,j} + m_2 a_{2,j}, \quad b^{\text{agg}} = m_1 b_1 + m_2 b_2$$
    - Because `m_1, m_2 > 0`, any point satisfying the original constraints automatically satisfies the aggregated inequality over $\mathbb{Q}$.
@@ -71,7 +71,7 @@ Single-row MIR (`extremum.exact_mir`) cannot derive valid cuts when continuous l
 
 - `exact_aggr_cuts: bool = false` — strictly opt-in; default `false` preserves bit-compatible v0.2.4 behavior.
 - `exact_aggr_cuts_max_rounds: usize = 2` — root separation rounds.
-- `exact_aggr_cuts_max_per_round: usize = 8` — max cuts admitted per round.
+- `exact_aggr_cuts_options.max_cuts_per_round: usize = 8` — max cuts admitted per round.
 - `exact_aggr_cuts_node_max_depth: usize = 0` — optional bounded node separation depth.
 - `exact_aggr_cuts_options: exact_aggr_cuts.Options = .{}` — fine-grained multiplier, pair, degree, coefficient-magnitude, and time budgets.
 - `Solution.exact_aggr_cuts_stats: exact_aggr_cuts.Stats` — reports `rounds`, `cancel_pairs_tried`, `unit_pairs_tried`, `admitted`, `skipped_*`, `rejected_source`, and `max_coeff_mag`.

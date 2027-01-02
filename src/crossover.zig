@@ -33,6 +33,8 @@ const model = @import("model.zig");
 const sparse = @import("sparse.zig");
 const simplex = @import("simplex.zig");
 const cert = @import("certificate.zig");
+const clock_guard = @import("clock_guard.zig");
+const GuardedClock = clock_guard.GuardedClock;
 const barrier = @import("barrier.zig");
 const Allocator = std.mem.Allocator;
 
@@ -245,17 +247,23 @@ const ClockGuard = struct {
     shared_mutated: ?*bool = null,
 
     fn latch(guard: *ClockGuard) void {
-        if (!sameModelFull(guard.snapshot, guard.original)) {
+        if (GuardedClock.upstreamMutated(guard.clock)) guard.mutated = true;
+        if (guard.shared_mutated) |sm| {
+            if (sm.*) guard.mutated = true;
+        }
+        if (!guard.mutated and !sameModelFull(guard.snapshot, guard.original)) {
             guard.mutated = true;
+        }
+        if (guard.mutated) {
             if (guard.shared_mutated) |sm| sm.* = true;
+            if (guard.clock) |c| {
+                if (GuardedClock.upstream(c)) |parent| parent.rejectSource();
+            }
         }
     }
 
     fn check(guard: *ClockGuard) bool {
         guard.latch();
-        if (guard.shared_mutated) |sm| {
-            if (sm.*) guard.mutated = true;
-        }
         return !guard.mutated;
     }
 
@@ -273,17 +281,22 @@ fn stamp(o: Options) i128 {
 }
 
 fn elapsed(o: Options, start: i128) u64 {
-    const sub = @subWithOverflow(stamp(o), start);
-    if (sub[1] != 0) return 0;
-    const d = sub[0];
-    return if (d > 0) @intCast(@min(d, std.math.maxInt(u64))) else 0;
+    return clock_guard.elapsedNs(stamp(o), start);
+}
+
+fn upstreamLatch(maybe_clock: ?Clock) ?*clock_guard.ObserverLatch {
+    const c = maybe_clock orelse return null;
+    if (c.now == ClockGuard.now) {
+        const guard: *ClockGuard = @ptrCast(@alignCast(c.context));
+        const inner = guard.clock orelse return null;
+        return GuardedClock.upstream(inner);
+    }
+    return GuardedClock.upstream(c);
 }
 
 fn budgetExceeded(o: Options, start: i128) bool {
-    if (o.max_time_ns) |budget_ns| {
-        if (o.clock != null and elapsed(o, start) >= budget_ns) return true;
-    }
-    return false;
+    const c = o.clock orelse return false;
+    return GuardedClock.budgetExceededWithUpstream(c, o.max_time_ns, start, upstreamLatch(o.clock));
 }
 
 fn validateLinearModel(m: *const model.Model) !void {

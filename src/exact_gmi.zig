@@ -8,6 +8,8 @@ const simplex = @import("simplex.zig");
 const math = @import("milp_cuts.zig");
 const cert = @import("certificate.zig");
 const rb = @import("rational_basis.zig");
+const clock_guard = @import("clock_guard.zig");
+const GuardedClock = clock_guard.GuardedClock;
 const R = rb.Rational;
 const Allocator = std.mem.Allocator;
 /// Optional timing observer. It must preserve borrowed input lifetimes, allocator
@@ -46,10 +48,10 @@ fn stamp(o: Options) i128 {
     return if (o.clock) |c| c.now(c.context) else 0;
 }
 fn elapsed(o: Options, start: i128) u64 {
-    const subtraction = @subWithOverflow(stamp(o), start);
-    if (subtraction[1] != 0) return 0;
-    const d = subtraction[0];
-    return if (d > 0) @intCast(@min(d, std.math.maxInt(u64))) else 0;
+    return clock_guard.elapsedNs(stamp(o), start);
+}
+fn budgetExceeded(o: Options, start: i128) bool {
+    return GuardedClock.budgetExceeded(o.clock, o.max_time_ns, start);
 }
 fn magnitude(n: i128) !u128 {
     if (n == std.math.minInt(i128)) return error.Overflow;
@@ -325,26 +327,44 @@ pub fn derive(c: *const Context, row: rb.Row) !Proof {
     if (!try proof.verify(c, &c.source)) return error.InvalidProof;
     return proof;
 }
+fn checkClock(options: Options, stats: *Stats) !void {
+    if (GuardedClock.upstreamMutated(options.clock)) {
+        stats.rejected_source += 1;
+        return error.SourceMutated;
+    }
+    if (GuardedClock.upstreamExpired(options.clock)) {
+        stats.stopped_budget += 1;
+        return error.TimeLimit;
+    }
+}
 pub fn compile(c: *const Context, target: usize, options: Options, stats: *Stats) !Proof {
+    try checkClock(options, stats);
     stats.attempted += 1;
     var start = stamp(options);
+    try checkClock(options, stats);
     var row = rb.recover(c.allocator, c.exact.problem, c.basis, target, .{ .max_structural = options.max_structural }) catch |err| {
         stats.recovery_ns +|= elapsed(options, start);
         return err;
     };
-    errdefer row.deinit();
+    var row_owned = true;
+    errdefer if (row_owned) row.deinit();
     stats.recovery_ns +|= elapsed(options, start);
+    try checkClock(options, stats);
     stats.recovered += 1;
     stats.max_structural = @max(stats.max_structural, row.reduced_dimension);
     for (row.lambda) |v| note(stats, v);
     for (row.projection.coefficients) |v| note(stats, v);
     note(stats, row.projection.rhs);
     start = stamp(options);
+    try checkClock(options, stats);
     var proof = derive(c, row) catch |err| {
         stats.derive_ns +|= elapsed(options, start);
         return err;
     };
+    row_owned = false;
+    errdefer proof.deinit();
     stats.derive_ns +|= elapsed(options, start);
+    try checkClock(options, stats);
     stats.compiled += 1;
     stats.max_scale_bits = @max(stats.max_scale_bits, proof.lcm_bits);
     for (proof.gamma) |v| note(stats, v);
@@ -356,6 +376,7 @@ pub fn compile(c: *const Context, target: usize, options: Options, stats: *Stats
 }
 fn rejected(stats: *Stats, err: anyerror) bool {
     switch (err) {
+        error.TimeLimit => {}, // checkClock already recorded the stopped stage.
         error.IntegerRhs => stats.integer_rhs += 1,
         error.InexactConversion, error.UnrepresentableFloat => stats.rejected_float += 1,
         error.Overflow, error.UnrepresentableDyadic, error.DimensionLimit => stats.rejected_domain += 1,
@@ -375,6 +396,14 @@ fn rejected(stats: *Stats, err: anyerror) bool {
 /// Like Model generally, borrowed storage and allocator operations require
 /// exclusive ownership; allocator callbacks must not reenter or mutate Model.
 pub fn separate(m: *model.Model, lp: *const model.LpSolution, limit: usize, options: Options, stats: *Stats) !usize {
+    if (GuardedClock.upstreamMutated(options.clock)) {
+        stats.rejected_source += 1;
+        return 0;
+    }
+    if (GuardedClock.upstreamExpired(options.clock)) {
+        stats.stopped_budget += 1;
+        return 0;
+    }
     const start = stamp(options);
     var c = context(m.allocator, m, lp) catch |err| {
         stats.context_ns +|= elapsed(options, start);
@@ -392,6 +421,10 @@ pub fn separate(m: *model.Model, lp: *const model.LpSolution, limit: usize, opti
     var pending_bytes: usize = 0;
     for (c.basis) |id| {
         if (pending.items.len >= limit) break;
+        if (budgetExceeded(options, start)) {
+            stats.stopped_budget += 1;
+            break;
+        }
         if (id >= c.integer.len or !c.integer[id]) continue;
         // Efficacy selection only: never changes a proved inequality or uses an
         // epsilon. Integer LP points do not need this target split cut.
@@ -426,8 +459,12 @@ pub fn separate(m: *model.Model, lp: *const model.LpSolution, limit: usize, opti
     // Reserve before the last epoch check: committing verified rows below cannot
     // invoke user code (including the timing observer) between check and append.
     try m.constraints.ensureUnusedCapacity(m.allocator, pending.items.len);
-    if (!c.matches(m)) {
+    if (GuardedClock.upstreamMutated(options.clock) or !c.matches(m)) {
         stats.rejected_source += 1;
+        return 0;
+    }
+    if (GuardedClock.upstreamExpired(options.clock)) {
+        stats.stopped_budget += 1;
         return 0;
     }
     const admitted = pending.items.len;

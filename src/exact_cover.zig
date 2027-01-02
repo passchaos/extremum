@@ -24,6 +24,8 @@ const std = @import("std");
 const model = @import("model.zig");
 const cert = @import("certificate.zig");
 const rb = @import("rational_basis.zig");
+const clock_guard = @import("clock_guard.zig");
+const GuardedClock = clock_guard.GuardedClock;
 const Allocator = std.mem.Allocator;
 
 pub const R = rb.Rational;
@@ -77,10 +79,11 @@ fn stamp(o: Options) i128 {
 }
 
 fn elapsed(o: Options, start: i128) u64 {
-    const subtraction = @subWithOverflow(stamp(o), start);
-    if (subtraction[1] != 0) return 0;
-    const d = subtraction[0];
-    return if (d > 0) @intCast(@min(d, std.math.maxInt(u64))) else 0;
+    return clock_guard.elapsedNs(stamp(o), start);
+}
+
+fn budgetExceeded(o: Options, start: i128) bool {
+    return GuardedClock.budgetExceeded(o.clock, o.max_time_ns, start);
 }
 
 fn magnitude(n: i128) !u128 {
@@ -657,6 +660,14 @@ pub fn deriveRow(
     options: Options,
     stats: ?*Stats,
 ) !CoverProof {
+    if (GuardedClock.upstreamMutated(options.clock)) {
+        if (stats) |s| s.rejected_source += 1;
+        return error.SourceMutated;
+    }
+    if (GuardedClock.upstreamExpired(options.clock)) {
+        if (stats) |s| s.stopped_budget += 1;
+        return error.TimeLimit;
+    }
     if (stats) |s| s.rows_scanned += 1;
     var source = m.clone(g) catch |err| {
         if (err != error.OutOfMemory) {
@@ -1043,7 +1054,7 @@ pub fn deriveRow(
     if (stats) |s| s.verify_ns +|= elapsed(options, verify_start);
     if (!ok) return error.InvalidCoverProof;
 
-    if (!proof.matches(m)) {
+    if (GuardedClock.upstreamMutated(options.clock) or !proof.matches(m)) {
         if (stats) |s| s.rejected_source += 1;
         return error.SourceMutated;
     }
@@ -1059,6 +1070,7 @@ fn isIgnorableSkip(err: anyerror) bool {
         error.NegativeCapacity,
         error.InfeasibleBounds,
         error.NoCover,
+        error.TimeLimit,
         error.NoViolation,
         error.Overflow,
         error.UnrepresentableDyadic,
@@ -1084,6 +1096,14 @@ pub fn separate(
     stats: *Stats,
 ) !usize {
     if (limit == 0) return 0;
+    if (GuardedClock.upstreamMutated(options.clock)) {
+        stats.rejected_source += 1;
+        return 0;
+    }
+    if (GuardedClock.upstreamExpired(options.clock)) {
+        stats.stopped_budget += 1;
+        return 0;
+    }
     if (lp.status != .optimal or lp.x.len != m.variables.items.len) {
         stats.rejected_source += 1;
         return 0;
@@ -1114,11 +1134,9 @@ pub fn separate(
     row_scan: for (0..snapshot.constraints.items.len) |r_idx| {
         for (signs) |sgn| {
             if (pending.items.len >= limit) break :row_scan;
-            if (options.max_time_ns) |budget_ns| {
-                if (options.clock != null and elapsed(options, batch_start) >= budget_ns) {
-                    stats.stopped_budget += 1;
-                    break :row_scan;
-                }
+            if (budgetExceeded(options, batch_start)) {
+                stats.stopped_budget += 1;
+                break :row_scan;
             }
             const r = snapshot.constraints.items[r_idx];
             const bnd = if (sgn == .upper) r.upper else r.lower;
@@ -1163,8 +1181,12 @@ pub fn separate(
     // invoke allocator or clock callbacks.
     try m.constraints.ensureUnusedCapacity(m.allocator, pending.items.len);
     _ = stamp(options);
-    if (!sameModel(&snapshot, m)) {
+    if (GuardedClock.upstreamMutated(options.clock) or !sameModel(&snapshot, m)) {
         stats.rejected_source += 1;
+        return 0;
+    }
+    if (GuardedClock.upstreamExpired(options.clock)) {
+        stats.stopped_budget += 1;
         return 0;
     }
     const admitted = pending.items.len;

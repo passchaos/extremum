@@ -414,7 +414,7 @@ test "dual_simplex rejects non-LP, invalid options/warm bases, transient Clock.n
             .{ .clock = .{ .context = &mut, .now = Mutator.now } },
             &st,
         ));
-        try std.testing.expect(mut.ticks >= 2);
+        try std.testing.expectEqual(@as(usize, 1), mut.ticks);
         try std.testing.expectEqual(@as(usize, 0), st.certified);
         try std.testing.expect(st.rejected_source >= 1);
 
@@ -2720,4 +2720,388 @@ test "dual_simplex v0.2.5 hyper-sparse Gilbert-Peierls vs dense FTRAN/BTRAN pari
     try std.testing.expect(st_hyper.ftran_sparse_calls > 0);
     try std.testing.expect(st_hyper.btran_sparse_calls > 0);
     try std.testing.expect(st_hyper.lu_nnz > 0);
+    try std.testing.expect(st_hyper.sparse_pricing_picks > 0);
+    try std.testing.expect(st_hyper.pricing_dirty_updates > 0);
+}
+
+test "dual_simplex v0.2.6 Koberstein long-step BFRT vs non-BFRT parity, pure zero-cost flips, and hyper-sparse dirty-row pricing" {
+    // 1. Boxed sparse LP (n = 128) comparing long-step BFRT vs use_bfrt=false and hyper vs dense pricing.
+    {
+        var m = ex.Model.init(g);
+        defer m.deinit();
+        const n: usize = 128;
+        for (0..n) |j| {
+            const c_j: f64 = -@as(f64, @floatFromInt((j * 13 + 7) % 23 + 1)) / 4.0;
+            const u_j: f64 = @as(f64, @floatFromInt((j * 5 + 3) % 7 + 1)) * 0.5;
+            _ = try m.addVar(0.0, u_j, c_j);
+        }
+        const offsets = [_]usize{ 0, 1, 2, 3, 7, 13, 29, 53 };
+        for (0..n / 2) |i| {
+            const k = 2 * i;
+            var terms: [8]ex.model.Term = undefined;
+            var len: usize = 0;
+            for (offsets, 0..) |off, t| {
+                const col = (k + off) % n;
+                var dup = false;
+                for (terms[0..len]) |prev| if (prev.variable == col) {
+                    dup = true;
+                    break;
+                };
+                if (!dup) {
+                    const coeff = @as(f64, @floatFromInt(((i + t * 3) % 5) + 1)) * 0.5;
+                    terms[len] = .{ .variable = col, .coefficient = coeff };
+                    len += 1;
+                }
+            }
+            _ = try m.addConstraint(terms[0..len], -ex.model.inf, 4.0 + @as(f64, @floatFromInt(i % 4)));
+        }
+
+        var st_bfrt_sp = ds.Stats{};
+        var sol_bfrt_sp = try ds.solveLp(g, &m, .{
+            .tolerance = 1e-8,
+            .dual_tolerance = 1e-8,
+            .use_bfrt = true,
+            .use_hyper_sparse = true,
+            .allow_cold_fallback = false,
+        }, &st_bfrt_sp);
+        defer sol_bfrt_sp.deinit();
+
+        var st_bfrt_dn = ds.Stats{};
+        var sol_bfrt_dn = try ds.solveLp(g, &m, .{
+            .tolerance = 1e-8,
+            .dual_tolerance = 1e-8,
+            .use_bfrt = true,
+            .use_hyper_sparse = false,
+            .allow_cold_fallback = false,
+        }, &st_bfrt_dn);
+        defer sol_bfrt_dn.deinit();
+
+        var st_nobfrt = ds.Stats{};
+        var sol_nobfrt = try ds.solveLp(g, &m, .{
+            .tolerance = 1e-8,
+            .dual_tolerance = 1e-8,
+            .use_bfrt = false,
+            .use_hyper_sparse = true,
+            .allow_cold_fallback = false,
+        }, &st_nobfrt);
+        defer sol_nobfrt.deinit();
+
+        try std.testing.expectEqual(ds.Status.optimal, sol_bfrt_sp.status);
+        try std.testing.expectEqual(ds.Status.optimal, sol_bfrt_dn.status);
+        try std.testing.expectEqual(ds.Status.optimal, sol_nobfrt.status);
+        try std.testing.expect(try sol_bfrt_sp.verify(&m, 1e-6));
+        try std.testing.expect(try sol_bfrt_dn.verify(&m, 1e-6));
+        try std.testing.expect(try sol_nobfrt.verify(&m, 1e-6));
+
+        // Exact bit-for-bit parity between hyper-sparse dirty-row heap pricing and dense pricing!
+        try std.testing.expectEqual(@as(u64, @bitCast(sol_bfrt_dn.objective)), @as(u64, @bitCast(sol_bfrt_sp.objective)));
+        try std.testing.expectEqual(st_bfrt_dn.phase2_pivots, st_bfrt_sp.phase2_pivots);
+        try std.testing.expectEqual(st_bfrt_dn.bfrt_flips, st_bfrt_sp.bfrt_flips);
+        try std.testing.expect(st_bfrt_sp.sparse_pricing_picks > 0);
+        try std.testing.expect(st_bfrt_sp.pricing_dirty_updates > 0);
+
+        // Long-step BFRT cuts pivots dramatically vs use_bfrt=false while matching optimum!
+        try std.testing.expectApproxEqAbs(sol_nobfrt.objective, sol_bfrt_sp.objective, 1e-7);
+        try std.testing.expect(st_bfrt_sp.bfrt_flips > 0);
+        try std.testing.expect(st_bfrt_sp.phase2_pivots < st_nobfrt.phase2_pivots);
+    }
+
+    // 2. Degenerate boxed LP exercising pure zero-cost bound-flipping steps (ZERO basis change!).
+    {
+        var m = ex.Model.init(g);
+        defer m.deinit();
+        // Zero-cost boxed variables x0..x3 in [0, 2]; row 0: x0 + x1 + x2 + x3 in [3.5, 5.5].
+        // Cold start sets x_j = 0 (at_lower, d_j = 0); row 0 violates lower bound by 3.5.
+        // Pure zero-cost BFRT flips x0 (delta=2) and x1 (delta=2) -> z_b = 4.0 in [3.5, 5.5]
+        // in ONE basis-free pure bound-flipping step (0 basis pivots!).
+        for (0..4) |_| _ = try m.addVar(0.0, 2.0, 0.0);
+        _ = try m.addConstraint(&.{
+            .{ .variable = 0, .coefficient = 1.0 },
+            .{ .variable = 1, .coefficient = 1.0 },
+            .{ .variable = 2, .coefficient = 1.0 },
+            .{ .variable = 3, .coefficient = 1.0 },
+        }, 3.5, 5.5);
+
+        var st_pure = ds.Stats{};
+        var sol_pure = try ds.solveLp(g, &m, .{
+            .tolerance = 1e-8,
+            .dual_tolerance = 1e-8,
+            .use_bfrt = true,
+            .use_hyper_sparse = true,
+            .allow_cold_fallback = false,
+        }, &st_pure);
+        defer sol_pure.deinit();
+
+        try std.testing.expectEqual(ds.Status.optimal, sol_pure.status);
+        try std.testing.expect(try sol_pure.verify(&m, 1e-7));
+        try std.testing.expect(st_pure.bfrt_pure_flips >= 1);
+        try std.testing.expectEqual(@as(usize, 0), st_pure.phase2_pivots);
+        try std.testing.expectEqual(@as(usize, 2), st_pure.bfrt_flips);
+    }
+}
+
+test "dual_simplex v0.2.6 ClockGuard zero post-check ticks and exhaustive OOM on BFRT + pure flips + InfeasHeap" {
+    // 1. Exhaustive ClockGuard tick-sweep on solveLp (both optimal and error paths).
+    var m = ex.Model.init(g);
+    defer m.deinit();
+    for (0..6) |j| {
+        _ = try m.addVar(0.0, 2.0, -@as(f64, @floatFromInt((j % 3) + 1)));
+    }
+    _ = try m.addConstraint(&.{
+        .{ .variable = 0, .coefficient = 1.0 },
+        .{ .variable = 1, .coefficient = 2.0 },
+        .{ .variable = 2, .coefficient = 1.0 },
+    }, -ex.model.inf, 3.0);
+    _ = try m.addConstraint(&.{
+        .{ .variable = 3, .coefficient = 1.0 },
+        .{ .variable = 4, .coefficient = 1.5 },
+        .{ .variable = 5, .coefficient = 1.0 },
+    }, -ex.model.inf, 2.5);
+
+    const SweepClk = struct {
+        ticks: usize = 0,
+        trigger: usize = 0,
+        mp: ?*ex.Model = null,
+        saved: f64 = 0.0,
+        dirty: bool = false,
+
+        fn now(ctx: *anyopaque) i128 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.ticks += 1;
+            if (self.ticks == self.trigger) {
+                self.saved = self.mp.?.variables.items[0].cost;
+                self.mp.?.variables.items[0].cost = -99.0;
+                self.dirty = true;
+            }
+            return @as(i128, @intCast(self.ticks)) * 10;
+        }
+        fn restore(self: *@This()) void {
+            if (self.dirty) {
+                self.mp.?.variables.items[0].cost = self.saved;
+                self.dirty = false;
+            }
+        }
+    };
+
+    var base_clk = SweepClk{};
+    {
+        var st = ds.Stats{};
+        var s = try ds.solveLp(g, &m, .{ .clock = .{ .context = &base_clk, .now = SweepClk.now }, .allow_cold_fallback = false }, &st);
+        defer s.deinit();
+        try std.testing.expect(try s.verify(&m, 1e-6));
+    }
+    const n_ok = base_clk.ticks;
+    try std.testing.expect(n_ok >= 2);
+    for (1..n_ok + 1) |tick| {
+        var clk = SweepClk{ .mp = &m, .trigger = tick };
+        defer clk.restore();
+        var st = ds.Stats{};
+        try std.testing.expectError(
+            error.SourceMutated,
+            ds.solveLp(g, &m, .{ .clock = .{ .context = &clk, .now = SweepClk.now }, .allow_cold_fallback = false }, &st),
+        );
+        try std.testing.expectEqual(@as(usize, 1), st.rejected_source);
+        try std.testing.expectEqual(tick, clk.ticks);
+    }
+
+    // Error path (max_iterations = 0 -> IterationLimit -> UncertifiedSolution with allow_cold_fallback=false)
+    var err_clk = SweepClk{};
+    {
+        var st = ds.Stats{};
+        try std.testing.expectError(
+            error.UncertifiedSolution,
+            ds.solveLp(g, &m, .{ .max_iterations = 0, .clock = .{ .context = &err_clk, .now = SweepClk.now }, .allow_cold_fallback = false }, &st),
+        );
+    }
+    const n_err = err_clk.ticks;
+    try std.testing.expectEqual(@as(usize, 1), n_err);
+    for (1..n_err + 1) |tick| {
+        var clk = SweepClk{ .mp = &m, .trigger = tick };
+        defer clk.restore();
+        var st = ds.Stats{};
+        try std.testing.expectError(
+            error.SourceMutated,
+            ds.solveLp(g, &m, .{ .max_iterations = 0, .clock = .{ .context = &clk, .now = SweepClk.now }, .allow_cold_fallback = false }, &st),
+        );
+        try std.testing.expectEqual(@as(usize, 1), st.rejected_source);
+        try std.testing.expectEqual(tick, clk.ticks);
+    }
+
+    // 2. Exhaustive OOM on BFRT long-step + pure flips + InfeasHeap dirty-row pricing
+    const H = struct {
+        fn runOom(a: std.mem.Allocator) !void {
+            var lp_m = ex.Model.init(a);
+            defer lp_m.deinit();
+            for (0..6) |j| {
+                const cj: f64 = if (j < 2) 0.0 else -@as(f64, @floatFromInt((j % 3) + 1));
+                _ = try lp_m.addVar(0.0, 2.0, cj);
+            }
+            _ = try lp_m.addConstraint(&.{
+                .{ .variable = 0, .coefficient = 1.0 },
+                .{ .variable = 1, .coefficient = 1.0 },
+            }, 1.5, 3.5);
+            _ = try lp_m.addConstraint(&.{
+                .{ .variable = 2, .coefficient = 1.0 },
+                .{ .variable = 3, .coefficient = 1.5 },
+                .{ .variable = 4, .coefficient = 1.0 },
+                .{ .variable = 5, .coefficient = 2.0 },
+            }, -ex.model.inf, 3.5);
+
+            var st = ds.Stats{};
+            var sol = try ds.solveLp(a, &lp_m, .{
+                .tolerance = 1e-8,
+                .dual_tolerance = 1e-8,
+                .use_bfrt = true,
+                .use_hyper_sparse = true,
+                .allow_cold_fallback = false,
+            }, &st);
+            defer sol.deinit();
+            try std.testing.expectEqual(ds.Status.optimal, sol.status);
+            try std.testing.expect(try sol.verify(&lp_m, 1e-6));
+        }
+    };
+    try std.testing.checkAllAllocationFailures(g, H.runOom, .{});
+}
+
+test "dual_simplex deadline latch stops callbacks, fallback and warm-start cleanup" {
+    const C = struct {
+        ticks: usize = 0,
+        stop_tick: usize,
+        fn now(ctx: *anyopaque) i128 {
+            const c: *@This() = @ptrCast(@alignCast(ctx));
+            c.ticks += 1;
+            return if (c.ticks >= c.stop_tick) 1000 else 0;
+        }
+    };
+    var m = ex.Model.init(g);
+    defer m.deinit();
+    for (0..6) |j| _ = try m.addVar(0, 1, -@as(f64, @floatFromInt(j + 1)));
+    var terms: [6]ex.model.Term = undefined;
+    for (&terms, 0..) |*t, j| t.* = .{ .variable = j, .coefficient = 1 };
+    _ = try m.addConstraint(&terms, -ex.model.inf, 1.5);
+    var root = try ds.solveLp(g, &m, .{}, null);
+    defer root.deinit();
+    for ([_]bool{ false, true }) |warm| {
+        for (1..4) |tick| {
+            var c = C{ .stop_tick = tick };
+            var st = ds.Stats{};
+            const options = ds.Options{ .clock = .{ .context = &c, .now = C.now }, .max_time_ns = if (tick == 1) 0 else 100 };
+            if (warm) {
+                try std.testing.expectError(error.UncertifiedSolution, ds.reoptimizeFromBasis(g, &m, .{ .dual_solution = &root }, options, &st));
+            } else {
+                try std.testing.expectError(error.UncertifiedSolution, ds.solveLp(g, &m, options, &st));
+            }
+            try std.testing.expectEqual(tick, c.ticks);
+            try std.testing.expect(!st.used_cold_fallback);
+            try std.testing.expectEqual(@as(usize, 0), st.certified);
+        }
+    }
+}
+
+test "dual_simplex exhaustive OOM n=66 BFRT candidate, dirty-row and certificate heap paths" {
+    var m = ex.Model.init(g);
+    defer m.deinit();
+    var terms: [66]ex.model.Term = undefined;
+    for (&terms, 0..) |*t, j| {
+        _ = try m.addVar(0, 1, -@as(f64, @floatFromInt(j + 1)));
+        t.* = .{ .variable = j, .coefficient = 1 };
+    }
+    _ = try m.addConstraint(&terms, -ex.model.inf, 1.5);
+    for (0..65) |_| _ = try m.addConstraint(&.{}, 0, 0);
+    const H = struct {
+        fn run(a: std.mem.Allocator, source: *const ex.Model) !void {
+            for ([_]bool{ true, false }) |ft| {
+                var st = ds.Stats{};
+                var sol = try ds.solveLp(a, source, .{ .use_forrest_tomlin = ft, .allow_cold_fallback = false }, &st);
+                defer sol.deinit();
+                try std.testing.expectEqual(ds.Status.optimal, sol.status);
+                try std.testing.expectEqual(@as(f64, -98.5), sol.objective);
+                try std.testing.expect(st.bfrt_flips >= 64);
+                try std.testing.expect(try sol.verify(source, 1e-6));
+            }
+        }
+    };
+    try std.testing.checkAllAllocationFailures(g, H.run, .{&m});
+}
+
+test "dual_simplex non-deadline presolve fallback preserves outer deadline and distinct presolve clock does not expire outer clock" {
+    const StepClock = struct {
+        ticks: usize = 0,
+        step_ns: i128 = 10,
+        fn now(ctx: *anyopaque) i128 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.ticks += 1;
+            return @as(i128, @intCast(self.ticks)) * self.step_ns;
+        }
+    };
+    // 1. Distinct presolve clock budget expiry leaves outer distinct clock live and solves to optimal.
+    {
+        var m = ex.Model.init(g);
+        defer m.deinit();
+        for (0..5) |_| _ = try m.addBinary(-1.0);
+        for (0..5) |i| {
+            _ = try m.addConstraint(&.{
+                .{ .variable = i, .coefficient = 1.0 },
+                .{ .variable = (i + 1) % 5, .coefficient = 1.0 },
+            }, -ex.model.inf, 1.0);
+        }
+        var outer_clk = StepClock{ .step_ns = 10 };
+        var pre_clk = StepClock{ .step_ns = 10 };
+        var st = ds.Stats{};
+        var sol = try ds.solveLp(g, &m, .{
+            .exact_presolve = true,
+            .clock = .{ .context = &outer_clk, .now = StepClock.now },
+            .max_time_ns = 10_000_000_000,
+            .exact_presolve_options = .{
+                .clock = .{ .context = &pre_clk, .now = StepClock.now },
+                .max_time_ns = 0,
+            },
+        }, &st);
+        defer sol.deinit();
+        try std.testing.expectEqual(ds.Status.optimal, sol.status);
+        try std.testing.expectEqual(@as(usize, 1), pre_clk.ticks);
+        try std.testing.expect(try sol.verify(&m, 1e-6));
+    }
+
+    // 2. Non-deadline reduced solve failure preserves outer clock polling during unpresolved fallback.
+    {
+        var prng = std.Random.DefaultPrng.init(22);
+        const rnd = prng.random();
+        var m = ex.Model.init(g);
+        defer m.deinit();
+        for (0..5) |_| {
+            const lo: f64 = 0.0;
+            const hi: f64 = if (rnd.boolean()) 1.0 else ex.model.inf;
+            const c: f64 = @as(f64, @floatFromInt(rnd.intRangeAtMost(i32, -4, 4)));
+            _ = try m.addVar(lo, hi, c);
+        }
+        _ = try m.addConstraint(&.{.{ .variable = 0, .coefficient = 1.0 }}, 1.0, 1.0);
+        for (0..4) |_| {
+            const v1 = rnd.uintLessThan(usize, 5);
+            const v2 = (v1 + 1 + rnd.uintLessThan(usize, 4)) % 5;
+            const c1: f64 = @as(f64, @floatFromInt(rnd.intRangeAtMost(i32, -3, 3)));
+            const c2: f64 = @as(f64, @floatFromInt(rnd.intRangeAtMost(i32, -3, 3)));
+            if (c1 == 0 and c2 == 0) continue;
+            const rhs: f64 = @as(f64, @floatFromInt(rnd.intRangeAtMost(i32, 0, 5)));
+            _ = try m.addConstraint(&.{ .{ .variable = v1, .coefficient = c1 }, .{ .variable = v2, .coefficient = c2 } }, -ex.model.inf, rhs);
+        }
+        const FallbackExpireClk = struct {
+            ticks: usize = 0,
+            fn now(ctx: *anyopaque) i128 {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                self.ticks += 1;
+                if (self.ticks >= 6) return 1_000_000;
+                return @as(i128, @intCast(self.ticks)) * 10;
+            }
+        };
+        var fclk = FallbackExpireClk{};
+        var st = ds.Stats{};
+        try std.testing.expectError(error.UncertifiedSolution, ds.solveLp(g, &m, .{
+            .exact_presolve = true,
+            .max_iterations = 2,
+            .clock = .{ .context = &fclk, .now = FallbackExpireClk.now },
+            .max_time_ns = 100,
+        }, &st));
+        try std.testing.expect(fclk.ticks >= 6);
+    }
 }

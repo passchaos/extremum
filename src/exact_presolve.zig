@@ -25,6 +25,8 @@ const std = @import("std");
 const model = @import("model.zig");
 const cert = @import("certificate.zig");
 const rb = @import("rational_basis.zig");
+const clock_guard = @import("clock_guard.zig");
+const GuardedClock = clock_guard.GuardedClock;
 const Allocator = std.mem.Allocator;
 
 pub const R = rb.Rational;
@@ -1434,9 +1436,18 @@ const ClockGuard = struct {
     mutated: bool = false,
 
     fn check(cg: *ClockGuard) bool {
-        if (cg.mutated) return false;
+        if (GuardedClock.upstreamMutated(cg.clock)) cg.mutated = true;
+        if (cg.mutated) {
+            if (cg.clock) |c| {
+                if (GuardedClock.upstream(c)) |parent| parent.rejectSource();
+            }
+            return false;
+        }
         if (!sameModel(cg.original, cg.snapshot)) {
             cg.mutated = true;
+            if (cg.clock) |c| {
+                if (GuardedClock.upstream(c)) |parent| parent.rejectSource();
+            }
             return false;
         }
         return true;
@@ -1451,14 +1462,13 @@ const ClockGuard = struct {
 
     fn elapsed(cg: *ClockGuard, start: i128) u64 {
         if (cg.clock == null) return 0;
-        const diff = @subWithOverflow(cg.now(), start);
-        if (diff[1] != 0 or diff[0] <= 0) return 0;
-        return @intCast(@min(diff[0], std.math.maxInt(u64)));
+        return clock_guard.elapsedNs(cg.now(), start);
     }
 
     fn budgetExceeded(cg: *ClockGuard, start: i128, max_ns: ?u64) bool {
-        const limit = max_ns orelse return false;
-        return cg.elapsed(start) >= limit;
+        const stopped = GuardedClock.budgetExceeded(cg.clock, max_ns, start);
+        _ = cg.check();
+        return stopped;
     }
 };
 
@@ -3203,6 +3213,30 @@ const WorkState = struct {
     }
 };
 
+// Borrowed source ownership transfers only after this no-op result is built.
+// Both budget stops and unsupported dyadics use the same identity maps.
+fn unchangedResult(g: Allocator, source: model.Model, stats: Stats) !Result {
+    var reduced = try source.clone(g);
+    errdefer reduced.deinit();
+    const var_map = try g.alloc(?usize, source.variables.items.len);
+    errdefer g.free(var_map);
+    for (var_map, 0..) |*dst, j| dst.* = j;
+    const row_map = try g.alloc(?usize, source.constraints.items.len);
+    errdefer g.free(row_map);
+    for (row_map, 0..) |*dst, i| dst.* = i;
+    const steps = try g.alloc(Step, 0);
+    return .{
+        .allocator = g,
+        .source = source,
+        .reduced = reduced,
+        .status = .unchanged,
+        .var_map = var_map,
+        .row_map = row_map,
+        .steps = steps,
+        .stats = stats,
+    };
+}
+
 /// Runs certified exact-rational LP/MILP presolve on `m` without mutating `m`.
 /// Rejects nonlinear/conic models (`error.NotLinear`) and transient `Clock.now` source
 /// mutations (`error.SourceMutated`).
@@ -3214,6 +3248,11 @@ pub fn presolve(
 ) !Result {
     @setFloatMode(.strict);
     var local_stats = Stats{ .attempted = 1 };
+    if (GuardedClock.upstreamMutated(options.clock)) {
+        local_stats.rejected_source += 1;
+        if (stats_out) |sp| mergeStats(sp, local_stats);
+        return error.SourceMutated;
+    }
 
     validateLinearModel(m) catch |err| {
         local_stats.rejected_source += 1;
@@ -3238,48 +3277,43 @@ pub fn presolve(
         return error.SourceMutated;
     }
 
+    if (GuardedClock.upstreamExpired(guard.clock)) {
+        local_stats.stopped_budget += 1;
+        var result = try unchangedResult(g, src_snap, local_stats);
+        src_owned = false;
+        errdefer result.deinit();
+        if (!guard.check()) {
+            local_stats.rejected_source += 1;
+            if (stats_out) |sp| mergeStats(sp, local_stats);
+            return error.SourceMutated;
+        }
+        if (stats_out) |sp| mergeStats(sp, local_stats);
+        return result;
+    }
+
     var ws = WorkState.init(g, &src_snap, options.relax_integrality, &local_stats) catch |err| switch (err) {
         error.UnrepresentableModel => {
-            var red = try src_snap.clone(g);
-            var red_owned = true;
-            errdefer if (red_owned) red.deinit();
-            const vm = try g.alloc(?usize, src_snap.variables.items.len);
-            var vm_owned = true;
-            errdefer if (vm_owned) g.free(vm);
-            for (vm, 0..) |*dst, j| dst.* = j;
-            const rm = try g.alloc(?usize, src_snap.constraints.items.len);
-            var rm_owned = true;
-            errdefer if (rm_owned) g.free(rm);
-            for (rm, 0..) |*dst, i| dst.* = i;
-            const empty_steps = try g.alloc(Step, 0);
+            var result = try unchangedResult(g, src_snap, local_stats);
+            src_owned = false;
+            errdefer result.deinit();
             local_stats.presolve_ns = guard.elapsed(start);
             if (!guard.check()) {
-                g.free(empty_steps);
                 local_stats.rejected_source += 1;
                 if (stats_out) |sp| mergeStats(sp, local_stats);
                 return error.SourceMutated;
             }
+            if (GuardedClock.upstreamExpired(guard.clock)) local_stats.stopped_budget += 1;
+            result.stats = local_stats;
             if (stats_out) |sp| mergeStats(sp, local_stats);
-            src_owned = false;
-            red_owned = false;
-            vm_owned = false;
-            rm_owned = false;
-            return .{
-                .allocator = g,
-                .source = src_snap,
-                .reduced = red,
-                .status = .unchanged,
-                .var_map = vm,
-                .row_map = rm,
-                .steps = empty_steps,
-                .stats = local_stats,
-            };
+            return result;
         },
         else => return err,
     };
     defer ws.deinit();
 
-    if (!(try ws.checkDirectContradictions())) {
+    if (GuardedClock.upstreamExpired(guard.clock)) {
+        local_stats.stopped_budget += 1;
+    } else if (!(try ws.checkDirectContradictions())) {
         var round: usize = 0;
         while (round < options.max_rounds) : (round += 1) {
             if (!guard.check()) {

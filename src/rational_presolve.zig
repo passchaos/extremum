@@ -24,6 +24,8 @@ const std = @import("std");
 const model = @import("model.zig");
 const rb = @import("rational_basis.zig");
 const rd = @import("rational_dual.zig");
+const clock_guard = @import("clock_guard.zig");
+const GuardedClock = clock_guard.GuardedClock;
 const Allocator = std.mem.Allocator;
 
 pub const R = rb.Rational;
@@ -174,10 +176,11 @@ fn stamp(o: Options) i128 {
 }
 
 fn elapsed(o: Options, start: i128) u64 {
-    const subtraction = @subWithOverflow(stamp(o), start);
-    if (subtraction[1] != 0) return 0;
-    const d = subtraction[0];
-    return if (d > 0) @intCast(@min(d, std.math.maxInt(u64))) else 0;
+    return clock_guard.elapsedNs(stamp(o), start);
+}
+
+fn budgetExceeded(o: Options, start: i128) bool {
+    return GuardedClock.budgetExceeded(o.clock, o.max_time_ns, start);
 }
 
 fn recordElapsed(stats: ?*Stats, options: Options, start: i128) void {
@@ -426,11 +429,9 @@ fn runFbbtRounds(
 ) FbbtOutcome {
     var out = FbbtOutcome{};
     round_loop: for (0..max_rounds) |_| {
-        if (options.max_time_ns) |budget_ns| {
-            if (options.clock != null and elapsed(options, start) >= budget_ns) {
-                out.stopped_budget = true;
-                break :round_loop;
-            }
+        if (budgetExceeded(options, start)) {
+            out.stopped_budget = true;
+            break :round_loop;
         }
         out.rounds_done += 1;
         var changed_in_round = false;
@@ -690,6 +691,10 @@ pub fn presolve(
     stats: ?*Stats,
 ) !Result {
     if (stats) |s| s.attempted += 1;
+    if (GuardedClock.upstreamMutated(options.clock)) {
+        if (stats) |s| s.rejected_source += 1;
+        return error.SourceMutated;
+    }
     var source = m.clone(g) catch |err| {
         if (err != error.OutOfMemory) {
             if (stats) |s| s.rejected_source += 1;
@@ -710,6 +715,11 @@ pub fn presolve(
         return err;
     };
 
+    if (GuardedClock.upstreamMutated(options.clock)) {
+        if (stats) |s| s.rejected_source += 1;
+        return error.SourceMutated;
+    }
+    const upstream_expired = GuardedClock.upstreamExpired(options.clock);
     const nv = work.variables.items.len;
     const nr = work.constraints.items.len;
 
@@ -732,7 +742,7 @@ pub fn presolve(
     var local_probe_fixings: usize = 0;
     var local_probe_tightenings: usize = 0;
     var local_probe_conflicts: usize = 0;
-    var local_stopped_budget: usize = 0;
+    var local_stopped_budget: usize = if (upstream_expired) 1 else 0;
     var rounds_done: usize = 0;
     var status: Status = .unchanged;
     var contradiction_kind: ContradictionKind = .none;
@@ -802,7 +812,7 @@ pub fn presolve(
     defer g.free(var_ok);
     @memset(var_ok, false);
 
-    if (status != .infeasible) {
+    if (!upstream_expired and status != .infeasible) {
         const init_res = initExactBounds(work.variables.items, var_lo, var_hi, var_ok, stats);
         local_overflow_skips += init_res.skips;
         if (init_res.infeasible) {
@@ -823,7 +833,7 @@ pub fn presolve(
     }
     @memset(rows_exact, .{});
 
-    const need_rows = status != .infeasible and (options.max_rounds > 0 or (options.probe_binary and options.probe_rounds > 0));
+    const need_rows = !upstream_expired and status != .infeasible and (options.max_rounds > 0 or (options.probe_binary and options.probe_rounds > 0));
     if (need_rows) {
         for (work.constraints.items, 0..) |row, r_idx| {
             const r_lo = ExtBound.fromLower(row.lower) catch {
@@ -862,7 +872,7 @@ pub fn presolve(
     }
 
     // 2. Bounded iterative exact-rational FBBT loop.
-    if (status != .infeasible and options.max_rounds > 0) {
+    if (!upstream_expired and status != .infeasible and options.max_rounds > 0) {
         const fbbt = runFbbtRounds(
             work.variables.items,
             work.constraints.items,
@@ -894,7 +904,7 @@ pub fn presolve(
     }
 
     // 3. Opt-in deterministic 0–1 binary probing / conflict deduction.
-    if (status != .infeasible and options.probe_binary and options.max_probe_vars > 0 and options.probe_rounds > 0 and options.max_probe_passes > 0 and nv > 0) {
+    if (!upstream_expired and status != .infeasible and options.probe_binary and options.max_probe_vars > 0 and options.probe_rounds > 0 and options.max_probe_passes > 0 and nv > 0) {
         const vars0 = g.alloc(model.Variable, nv) catch |err| {
             recordElapsed(stats, options, start);
             return err;
@@ -932,11 +942,9 @@ pub fn presolve(
 
             for (0..nv) |j| {
                 if (probed_in_pass >= options.max_probe_vars) break;
-                if (options.max_time_ns) |budget_ns| {
-                    if (options.clock != null and elapsed(options, start) >= budget_ns) {
-                        local_stopped_budget += 1;
-                        break :pass_loop;
-                    }
+                if (budgetExceeded(options, start)) {
+                    local_stopped_budget += 1;
+                    break :pass_loop;
                 }
                 const vj = work.variables.items[j];
                 if (!var_ok[j] or vj.kind != .binary or vj.lower != 0 or vj.upper != 1) continue;
@@ -1107,7 +1115,7 @@ pub fn presolve(
     }
 
     recordElapsed(stats, options, start);
-    if (!sameModel(&source, m)) {
+    if (GuardedClock.upstreamMutated(options.clock) or !sameModel(&source, m)) {
         if (stats) |s| s.rejected_source += 1;
         return error.SourceMutated;
     }

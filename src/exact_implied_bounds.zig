@@ -21,6 +21,8 @@ const model = @import("model.zig");
 const cert = @import("certificate.zig");
 const rb = @import("rational_basis.zig");
 const rp = @import("rational_presolve.zig");
+const clock_guard = @import("clock_guard.zig");
+const GuardedClock = clock_guard.GuardedClock;
 const Allocator = std.mem.Allocator;
 
 pub const R = rb.Rational;
@@ -98,17 +100,11 @@ fn stamp(o: Options) i128 {
 }
 
 fn elapsed(o: Options, start: i128) u64 {
-    const sub = @subWithOverflow(stamp(o), start);
-    if (sub[1] != 0) return 0;
-    const d = sub[0];
-    return if (d > 0) @intCast(@min(d, std.math.maxInt(u64))) else 0;
+    return clock_guard.elapsedNs(stamp(o), start);
 }
 
 fn budgetExceeded(o: Options, start: i128) bool {
-    if (o.max_time_ns) |budget_ns| {
-        if (o.clock != null and elapsed(o, start) >= budget_ns) return true;
-    }
-    return false;
+    return GuardedClock.budgetExceeded(o.clock, o.max_time_ns, start);
 }
 
 fn magnitude(n: i128) !u128 {
@@ -660,6 +656,14 @@ pub fn deriveRelation(
     options: Options,
     stats: ?*Stats,
 ) !ImpliedBoundProof {
+    if (GuardedClock.upstreamMutated(options.clock)) {
+        if (stats) |s| s.rejected_source += 1;
+        return error.SourceMutated;
+    }
+    if (GuardedClock.upstreamExpired(options.clock)) {
+        if (stats) |s| s.stopped_budget += 1;
+        return error.TimeLimit;
+    }
     var snapshot = m.clone(g) catch |err| {
         if (err != error.OutOfMemory) {
             if (stats) |s| s.rejected_source += 1;
@@ -694,9 +698,13 @@ pub fn deriveRelation(
     errdefer proof.deinit();
     if (stats) |s| s.build_ns +|= elapsed(options, start);
 
-    if (!proof.matches(m)) {
+    if (GuardedClock.upstreamMutated(options.clock) or !proof.matches(m)) {
         if (stats) |s| s.rejected_source += 1;
         return error.SourceMutated;
+    }
+    if (GuardedClock.upstreamExpired(options.clock)) {
+        if (stats) |s| s.stopped_budget += 1;
+        return error.TimeLimit;
     }
     if (stats) |s| {
         s.relations_derived += 1;
@@ -760,6 +768,10 @@ pub fn buildTable(
 ) !ImpliedBoundTable {
     @setFloatMode(.strict);
     if (stats) |s| s.table_builds += 1;
+    if (GuardedClock.upstreamMutated(options.clock)) {
+        if (stats) |s| s.rejected_source += 1;
+        return error.SourceMutated;
+    }
 
     var source = m.clone(g) catch |err| {
         if (err != error.OutOfMemory) {
@@ -779,6 +791,16 @@ pub fn buildTable(
         return err;
     };
 
+    if (GuardedClock.upstreamMutated(options.clock)) {
+        if (stats) |s| s.rejected_source += 1;
+        return error.SourceMutated;
+    }
+    if (GuardedClock.upstreamExpired(options.clock)) {
+        const proofs = try g.alloc(ImpliedBoundProof, 0);
+        source_owned = false;
+        if (stats) |s| s.stopped_budget += 1;
+        return .{ .allocator = g, .source = source, .proofs = proofs };
+    }
     const n = source.variables.items.len;
     const eb = try g.alloc(EffectiveVarBounds, n);
     defer g.free(eb);
@@ -801,7 +823,9 @@ pub fn buildTable(
     var active_vars: std.ArrayList(usize) = .empty;
     defer active_vars.deinit(g);
 
-    for (source.constraints.items, 0..) |row, r_idx| {
+    if (GuardedClock.upstreamExpired(options.clock)) {
+        if (stats) |s| s.stopped_budget += 1;
+    } else for (source.constraints.items, 0..) |row, r_idx| {
         if (options.max_relations > 0 and proofs.items.len >= options.max_relations) {
             if (stats) |s| s.stopped_budget += 1;
             break;
@@ -932,7 +956,7 @@ pub fn buildTable(
     if (stats) |s| s.verify_ns +|= elapsed(options, v_start);
     if (!ok) return error.InvalidImpliedBoundProof;
 
-    if (!tbl.matches(m)) {
+    if (GuardedClock.upstreamMutated(options.clock) or !tbl.matches(m)) {
         if (stats) |s| s.rejected_source += 1;
         return error.SourceMutated;
     }
@@ -985,6 +1009,14 @@ pub fn separateWithTable(
     stats: ?*Stats,
 ) !usize {
     @setFloatMode(.strict);
+    if (GuardedClock.upstreamMutated(options.clock)) {
+        if (stats) |s| s.rejected_source += 1;
+        return error.SourceMutated;
+    }
+    if (GuardedClock.upstreamExpired(options.clock)) {
+        if (stats) |s| s.stopped_budget += 1;
+        return 0;
+    }
     const g = m.allocator;
 
     var snapshot = m.clone(g) catch |err| {
@@ -1116,7 +1148,8 @@ pub fn separateWithTable(
 
     // Pre-reserve capacity BEFORE final source-match check so commit is OOM-atomic!
     try m.constraints.ensureUnusedCapacity(g, staged_rows.items.len);
-    if (!sameModel(&snapshot, m) or
+    if (GuardedClock.upstreamMutated(options.clock) or
+        !sameModel(&snapshot, m) or
         !sameModel(&snapshot, &lp.source) or
         lp.status != lp_status_snap or
         !sameF64Slice(x_lp_snap, lp.x))
@@ -1125,6 +1158,10 @@ pub fn separateWithTable(
         return error.SourceMutated;
     }
 
+    if (GuardedClock.upstreamExpired(options.clock)) {
+        if (stats) |s| s.stopped_budget += 1;
+        return 0;
+    }
     const added = staged_rows.items.len;
     m.constraints.appendSliceAssumeCapacity(staged_rows.items);
     staged_rows.clearRetainingCapacity();

@@ -33,6 +33,8 @@ const model = @import("model.zig");
 const cert = @import("certificate.zig");
 const rb = @import("rational_basis.zig");
 const rp = @import("rational_presolve.zig");
+const clock_guard = @import("clock_guard.zig");
+const GuardedClock = clock_guard.GuardedClock;
 const Allocator = std.mem.Allocator;
 
 pub const R = rb.Rational;
@@ -101,10 +103,11 @@ fn stamp(o: Options) i128 {
 }
 
 fn elapsed(o: Options, start: i128) u64 {
-    const subtraction = @subWithOverflow(stamp(o), start);
-    if (subtraction[1] != 0) return 0;
-    const d = subtraction[0];
-    return if (d > 0) @intCast(@min(d, std.math.maxInt(u64))) else 0;
+    return clock_guard.elapsedNs(stamp(o), start);
+}
+
+fn budgetExceeded(o: Options, start: i128) bool {
+    return GuardedClock.budgetExceeded(o.clock, o.max_time_ns, start);
 }
 
 fn magnitude(n: i128) !u128 {
@@ -714,6 +717,14 @@ pub fn deriveRow(
     options: Options,
     stats: ?*Stats,
 ) !CoeffTightenProof {
+    if (GuardedClock.upstreamMutated(options.clock)) {
+        if (stats) |s| s.rejected_source += 1;
+        return error.SourceMutated;
+    }
+    if (GuardedClock.upstreamExpired(options.clock)) {
+        if (stats) |s| s.stopped_budget += 1;
+        return error.TimeLimit;
+    }
     var snapshot = m.clone(g) catch |err| {
         if (err != error.OutOfMemory) {
             if (stats) |s| s.rejected_source += 1;
@@ -735,7 +746,7 @@ pub fn deriveRow(
     errdefer proof.deinit();
     if (stats) |s| s.derive_ns +|= elapsed(options, start);
 
-    if (!proof.matches(m)) {
+    if (GuardedClock.upstreamMutated(options.clock) or !proof.matches(m)) {
         if (stats) |s| s.rejected_source += 1;
         return error.SourceMutated;
     }
@@ -877,6 +888,10 @@ pub fn tighten(
     stats: ?*Stats,
 ) !Result {
     if (stats) |s| s.attempted += 1;
+    if (GuardedClock.upstreamMutated(options.clock)) {
+        if (stats) |s| s.rejected_source += 1;
+        return error.SourceMutated;
+    }
     var source = m.clone(g) catch |err| {
         if (err != error.OutOfMemory) {
             if (stats) |s| s.rejected_source += 1;
@@ -895,6 +910,18 @@ pub fn tighten(
         return err;
     };
 
+    if (GuardedClock.upstreamMutated(options.clock)) {
+        if (stats) |s| s.rejected_source += 1;
+        return error.SourceMutated;
+    }
+    if (GuardedClock.upstreamExpired(options.clock)) {
+        var unchanged = try source.clone(g);
+        errdefer unchanged.deinit();
+        const proofs = try g.alloc(CoeffTightenProof, 0);
+        source_owned = false;
+        if (stats) |s| s.stopped_budget += 1;
+        return .{ .allocator = g, .source = source, .tightened = unchanged, .proofs = proofs, .status = .unchanged };
+    }
     var tightened = source.clone(g) catch |err| {
         if (stats) |s| s.derive_ns +|= elapsed(options, start);
         return err;
@@ -913,18 +940,18 @@ pub fn tighten(
     var coeffs_tightened: usize = 0;
 
     const signs = [_]RowSign{ .upper, .lower };
-    row_loop: for (0..source.constraints.items.len) |r_idx| {
+    if (GuardedClock.upstreamExpired(options.clock)) {
+        if (stats) |s| s.stopped_budget += 1;
+    } else row_loop: for (0..source.constraints.items.len) |r_idx| {
         const orig_row = source.constraints.items[r_idx];
         for (signs) |sgn| {
             if (options.max_rows > 0 and proofs.items.len >= options.max_rows) {
                 if (stats) |s| s.stopped_budget += 1;
                 break :row_loop;
             }
-            if (options.max_time_ns) |budget_ns| {
-                if (options.clock != null and elapsed(options, start) >= budget_ns) {
-                    if (stats) |s| s.stopped_budget += 1;
-                    break :row_loop;
-                }
+            if (budgetExceeded(options, start)) {
+                if (stats) |s| s.stopped_budget += 1;
+                break :row_loop;
             }
             const bnd = if (sgn == .upper) orig_row.upper else orig_row.lower;
             if (!std.math.isFinite(bnd)) continue;
@@ -1020,7 +1047,7 @@ pub fn tighten(
     if (stats) |s| s.verify_ns +|= elapsed(options, v_start);
     if (!ok) return error.InvalidCoeffTightenProof;
 
-    if (!res.matches(m)) {
+    if (GuardedClock.upstreamMutated(options.clock) or !res.matches(m)) {
         if (stats) |s| s.rejected_source += 1;
         return error.SourceMutated;
     }

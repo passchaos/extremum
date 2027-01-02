@@ -329,7 +329,7 @@ test "milp exact_rins_dins Clock.now n65 exhaustive OOM ownership" {
     try std.testing.checkAllAllocationFailures(g, oomMilpLnsClock65, .{});
 }
 
-test "exact_lns and outer milp latch transient Clock.now mutation restored on tick 2" {
+test "exact_lns transient mutation and outer milp prevents post-latch restoration ticks" {
     const TransientClock = struct {
         original: *ex.Model,
         node: *ex.Model,
@@ -494,9 +494,12 @@ test "exact_lns and outer milp latch transient Clock.now mutation restored on ti
             .exact_rins_dins = true,
             .exact_lns_options = opts,
         }));
-        try std.testing.expect(clock.ticks >= 2);
+        // The outer solve now suppresses all callbacks after the mutation latch;
+        // tick 2 must NOT run just to restore the borrowed source during cleanup.
+        try std.testing.expectEqual(@as(usize, 1), clock.ticks);
         try std.testing.expectEqual(@as(f64, -3), clock.after_first);
-        try std.testing.expectEqual(@as(f64, -2), clock.after_second);
+        try std.testing.expectEqual(@as(f64, 0), clock.after_second);
+        clock.alter(true); // Restore explicitly in the caller, not in a forbidden tick.
         try std.testing.expectEqual(@as(f64, -2), m.variables.items[0].cost);
     }
 }

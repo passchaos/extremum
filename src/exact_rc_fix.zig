@@ -28,6 +28,8 @@ const cert = @import("certificate.zig");
 const rb = @import("rational_basis.zig");
 const rd = @import("rational_dual.zig");
 const rp = @import("rational_presolve.zig");
+const clock_guard = @import("clock_guard.zig");
+const GuardedClock = clock_guard.GuardedClock;
 const Allocator = std.mem.Allocator;
 
 pub const R = rb.Rational;
@@ -75,10 +77,11 @@ fn stamp(o: Options) i128 {
 }
 
 fn elapsed(o: Options, start: i128) u64 {
-    const subtraction = @subWithOverflow(stamp(o), start);
-    if (subtraction[1] != 0) return 0;
-    const d = subtraction[0];
-    return if (d > 0) @intCast(@min(d, std.math.maxInt(u64))) else 0;
+    return clock_guard.elapsedNs(stamp(o), start);
+}
+
+fn budgetExceeded(o: Options, start: i128) bool {
+    return GuardedClock.budgetExceeded(o.clock, o.max_time_ns, start);
 }
 
 fn magnitude(n: i128) !u128 {
@@ -452,6 +455,14 @@ pub fn deriveSubtree(
     options: Options,
     stats: ?*Stats,
 ) !RcFixProof {
+    if (GuardedClock.upstreamMutated(options.clock)) {
+        if (stats) |s| s.rejected_source += 1;
+        return error.SourceMutated;
+    }
+    if (GuardedClock.upstreamExpired(options.clock)) {
+        if (stats) |s| s.stopped_budget += 1;
+        return error.TimeLimit;
+    }
     if (stats) |s| s.attempted += 1;
 
     var source = m.clone(g) catch |err| {
@@ -589,11 +600,9 @@ pub fn deriveSubtree(
         noteRational(stats, gap);
 
         var_loop: for (source.variables.items, dual_copy.rc, 0..) |mv, rc_j, j| {
-            if (options.max_time_ns) |budget_ns| {
-                if (options.clock != null and elapsed(options, start) >= budget_ns) {
-                    if (stats) |s| s.stopped_budget += 1;
-                    break :var_loop;
-                }
+            if (budgetExceeded(options, start)) {
+                if (stats) |s| s.stopped_budget += 1;
+                break :var_loop;
             }
             if (mv.kind == .continuous) continue;
             noteRational(stats, rc_j);
@@ -764,7 +773,7 @@ pub fn deriveSubtree(
             }
         }
     }
-    if (!proof.matches(m) or !sameModel(&proof.incumbent_source, incumbent_model) or !same_inc_vec or !sameModel(&proof.dual.source, &dual.source)) {
+    if (GuardedClock.upstreamMutated(options.clock) or !proof.matches(m) or !sameModel(&proof.incumbent_source, incumbent_model) or !same_inc_vec or !sameModel(&proof.dual.source, &dual.source)) {
         if (stats) |s| s.rejected_source += 1;
         return error.SourceMutated;
     }
@@ -803,6 +812,14 @@ pub fn deriveSubtreeFromLp(
     stats: ?*Stats,
     dual_stats: ?*rd.Stats,
 ) !RcFixProof {
+    if (GuardedClock.upstreamMutated(options.clock)) {
+        if (stats) |s| s.rejected_source += 1;
+        return error.SourceMutated;
+    }
+    if (GuardedClock.upstreamExpired(options.clock)) {
+        if (stats) |s| s.stopped_budget += 1;
+        return error.TimeLimit;
+    }
     var snap_m = m.clone(g) catch |err| {
         if (err != error.OutOfMemory) {
             if (stats) |s| s.rejected_source += 1;
@@ -838,7 +855,7 @@ pub fn deriveSubtreeFromLp(
     errdefer proof.deinit();
 
     _ = stamp(options);
-    if (!sameModel(&snap_m, m) or !sameModel(&snap_inc, incumbent_model)) {
+    if (GuardedClock.upstreamMutated(options.clock) or !sameModel(&snap_m, m) or !sameModel(&snap_inc, incumbent_model)) {
         if (stats) |s| s.rejected_source += 1;
         return error.SourceMutated;
     }

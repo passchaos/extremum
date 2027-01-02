@@ -28,6 +28,8 @@
 //!   re-verifies the entire derivation algebraically inside `MirProof.verify`.
 const std = @import("std");
 const model = @import("model.zig");
+const clock_guard = @import("clock_guard.zig");
+const GuardedClock = clock_guard.GuardedClock;
 const cert = @import("certificate.zig");
 const rb = @import("rational_basis.zig");
 const rp = @import("rational_presolve.zig");
@@ -100,10 +102,11 @@ fn stamp(o: Options) i128 {
 }
 
 fn elapsed(o: Options, start: i128) u64 {
-    const subtraction = @subWithOverflow(stamp(o), start);
-    if (subtraction[1] != 0) return 0;
-    const d = subtraction[0];
-    return if (d > 0) @intCast(@min(d, std.math.maxInt(u64))) else 0;
+    return clock_guard.elapsedNs(stamp(o), start);
+}
+
+fn budgetExceeded(o: Options, start: i128) bool {
+    return GuardedClock.budgetExceeded(o.clock, o.max_time_ns, start);
 }
 
 fn magnitude(n: i128) !u128 {
@@ -874,6 +877,14 @@ pub fn deriveRow(
     stats: ?*Stats,
 ) !MirProof {
     @setFloatMode(.strict);
+    if (GuardedClock.upstreamMutated(options.clock)) {
+        if (stats) |s| s.rejected_source += 1;
+        return error.SourceMutated;
+    }
+    if (GuardedClock.upstreamExpired(options.clock)) {
+        if (stats) |s| s.stopped_budget += 1;
+        return error.TimeLimit;
+    }
     if (stats) |s| s.rows_scanned += 1;
 
     var source = m.clone(g) catch |err| {
@@ -1129,11 +1140,9 @@ pub fn deriveRow(
         }
 
         for (divisors[0..ndiv]) |div_q| {
-            if (options.max_time_ns) |budget_ns| {
-                if (options.clock != null and elapsed(options, start) >= budget_ns) {
-                    if (stats) |s| s.stopped_budget += 1;
-                    break :policy_loop;
-                }
+            if (budgetExceeded(options, start)) {
+                if (stats) |s| s.stopped_budget += 1;
+                break :policy_loop;
             }
             const cand = buildCandidate(g, &source, row_idx, sign, a, b, shifts_work, bnd_work, div_q, x_snap, options.max_coeff_mag, stats) catch |err| {
                 if (err == error.OutOfMemory) {
@@ -1205,7 +1214,7 @@ pub fn deriveRow(
             }
         }
     }
-    if (!winner.proof.matches(m) or !same_x) {
+    if (GuardedClock.upstreamMutated(options.clock) or !winner.proof.matches(m) or !same_x) {
         if (stats) |s| s.rejected_source += 1;
         return error.SourceMutated;
     }
@@ -1220,6 +1229,7 @@ fn isIgnorableSkip(err: anyerror) bool {
         error.NoIntegerVariables,
         error.InfeasibleBounds,
         error.IntegerRhs,
+        error.TimeLimit,
         error.NoViolation,
         error.ZeroCut,
         error.Overflow,
@@ -1245,6 +1255,14 @@ pub fn separate(
     stats: *Stats,
 ) !usize {
     if (limit == 0) return 0;
+    if (GuardedClock.upstreamMutated(options.clock)) {
+        stats.rejected_source += 1;
+        return 0;
+    }
+    if (GuardedClock.upstreamExpired(options.clock)) {
+        stats.stopped_budget += 1;
+        return 0;
+    }
     if (lp.status != .optimal or lp.x.len != m.variables.items.len) {
         stats.rejected_source += 1;
         return 0;
@@ -1281,11 +1299,9 @@ pub fn separate(
     row_scan: for (0..snapshot.constraints.items.len) |r_idx| {
         for (signs) |sgn| {
             if (pending.items.len >= limit) break :row_scan;
-            if (options.max_time_ns) |budget_ns| {
-                if (options.clock != null and elapsed(options, batch_start) >= budget_ns) {
-                    stats.stopped_budget += 1;
-                    break :row_scan;
-                }
+            if (budgetExceeded(options, batch_start)) {
+                stats.stopped_budget += 1;
+                break :row_scan;
             }
             const r = snapshot.constraints.items[r_idx];
             const bnd = if (sgn == .upper) r.upper else r.lower;
@@ -1340,8 +1356,12 @@ pub fn separate(
             }
         }
     }
-    if (!sameModel(&snapshot, m) or !sameModel(&snapshot, &lp.source) or !same_x) {
+    if (GuardedClock.upstreamMutated(options.clock) or !sameModel(&snapshot, m) or !sameModel(&snapshot, &lp.source) or !same_x) {
         stats.rejected_source += 1;
+        return 0;
+    }
+    if (GuardedClock.upstreamExpired(options.clock)) {
+        stats.stopped_budget += 1;
         return 0;
     }
     const admitted = pending.items.len;
