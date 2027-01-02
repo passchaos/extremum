@@ -1,4 +1,4 @@
-# extremum 0.2.4
+# extremum 0.2.5
 
 **MILP safety erratum:** do not rely on v0.1.0 (`6fa047f`) MILP results.
 Independent adversarial review found an invalid cover cut from rounded sums,
@@ -722,10 +722,67 @@ On paired interleaved ReleaseFast CPU benchmarks (5 repeats, every solve certifi
   bit-exact) plus full **302/302** v0.2.3 regression (`2,153/2,153` forgeries, `0` violations).
 See [`docs/presolve_and_ft_updates.md`](docs/presolve_and_ft_updates.md) and
 [`bench/V024_VERIFICATION.md`](bench/V024_VERIFICATION.md).
-Full fresh-cache qualification passes **281/281** tests in all three modes (0 leaks),
-**12/12** ReleaseSafe examples, and the static ReleaseSafe CLI.
-See [`docs/dual_simplex_warmstart.md`](docs/dual_simplex_warmstart.md) and
-[`bench/V023_VERIFICATION.md`](bench/V023_VERIFICATION.md).
+
+## Hyper-sparse Gilbert–Peierls LU & exact-rational 2-row aggregated MIR cuts (v0.2.5)
+
+Upgrades the sparse Dual Simplex factorization/solve kernel and adds opt-in exact-rational
+multi-row cutting planes in pure zero-dependency Zig while keeping `src/certificate.zig`
+strictly untouched (`329` lines), `.dependencies = .{}`, zero C/FFI, and default MILP
+options bit-compatible with v0.2.4:
+
+- **Hyper-Sparse Gilbert–Peierls Topological DFS FTRAN/BTRAN & Markowitz Degree-Bucket
+  Sparse LU (`extremum.dual_simplex`, `Options.use_hyper_sparse: bool = true`)**:
+  replaces O(m) dense factor scans on sparse RHS inputs (`e_j`, single sparse column `A_j`,
+  sparse pivot rows) with iterative stack-safe Gilbert–Peierls topological DFS reach
+  (`ftranSparse`, `btranSparse`, `ftranScaledUnitSparse`) using O(1) monotonic timestamp
+  scatter/gather resets (zero per-pivot heap allocations) and exact bit-identical `f64`
+  accumulation order, paired with Markowitz minimum-degree bucket pivot selection and O(1)
+  singleton elimination in `SparseFactor.factor`. Reports `lu_nnz`, `ftran_sparse_calls`,
+  `btran_sparse_calls`, and dense fallback counters in `dual_simplex.Stats`. Every final
+  termination and warm-basis admission still refactorizes fresh (`lu.updateCount() == 0`)
+  and passes through unchanged Banach `certifyBasisInverse` + untouched `src/certificate.zig`.
+- **Opt-In Exact-Rational 2-Row Aggregated MIR Cuts (`extremum.exact_aggr_cuts`,
+  `milp.Options.exact_aggr_cuts: bool = false`, `exact_aggr_cuts_max_rounds: usize = 2`,
+  `exact_aggr_cuts_node_max_depth: usize = 0`)**:
+  combines distinct original rows (`m1 * row_i + m2 * row_j`, coprime positive integers
+  `1 <= m1, m2 <= 12`) in checked `i128` `Rational` arithmetic to cancel bounded or **free**
+  continuous linking slacks (where 1-row `exact_mir` emits `0` cuts) and shared integer
+  variables around fractional integers, applies exact Marchand–Wolsey c-MIR/MIR rounding
+  and primitive lossless binary64 scaling, and independently replays every proof on the
+  **ORIGINAL unrelaxed MILP** via `AggrMirProof.verify` with `ClockGuard` mutation
+  rejection and single-`defer` OOM-atomic rollback.
+
+```sh
+$ZIG build example-hypersparse-aggr-cuts -Doptimize=ReleaseSafe
+$ZIG build bench-v025 -Doptimize=ReleaseFast
+python3 bench/fraction_v025.py --zig "$ZIG"
+```
+
+On paired interleaved ReleaseFast CPU benchmarks (5 repeats, every solve certified):
+- **Cross-version vs frozen `v0.2.4`**: scales monotonically from `SmallLP16` **0.99x**
+  (`1.007 -> 1.014 ms`, `+7 us` noise), `SparseLP256` **1.06x**, `SparseLP512` **1.11x**
+  (`33.319 -> 30.036 ms`), `SparseLP1024` **1.15x** (`88.271 -> 77.028 ms`), to
+  `SparseLP2048` **1.24x** (`280.071 -> 226.736 ms`, `100%` hyper-sparse FTRAN/BTRAN hit
+  rate; untouched `certificate.zig` verification accounts for `195.4 ms` / `89%` of total
+  time, so pure inner simplex+LU runtime drops from `~84.7 ms` to `~24.3–31.4 ms`), plus
+  `PresolveLP960` **1.07x–1.10x** and `CoupledLP256..512` **1.02x–1.03x** (`87%–93%`
+  certificate floor). `SparseMILP256` reaches **2.05x** vs baseline MILP (`997.319 -> 486.003 ms`).
+- **Opt-In 2-Row Aggregated MIR Cuts**: on continuous-slack linking MILPs, `exact_aggr_cuts`
+  speeds up `AggrCancelMILP6` by **3.63x** (`20.599 -> 5.682 ms`, `27 -> 1` root node),
+  `AggrCancelMILP8` by **2.73x** (**3.80x** combined with `exact_mir`, `171 -> 11` nodes),
+  `AggrCancelMILP10` by **7.86x** (`101.729 -> 12.947 ms`, `115 -> 1` root node),
+  `AggrCancelMILP12` by **2.37x** (**2.43x** combined, `263 -> 39` nodes), and
+  `FreeCancelMILP8` (free continuous slacks where 1-row `exact_mir` emits **0 cuts**) by
+  **1.44x** (`177.750 -> 123.131 ms`, **`105 -> 1` root node**).
+- **Qualification**: **306/306** tests passing with **0 leaks** across Debug, ReleaseSafe,
+  and ReleaseFast; **14/14** ReleaseSafe examples (`42/42` steps); static ReleaseSafe CLI
+  (`0.2.5`, `NO_INTERP_NO_DYNAMIC`); **162/162** v0.2.5 Python `Fraction` oracle cases
+  (`1,152/1,152` forgeries + `18/18` singular rejected, `101` cuts / `569` integer points
+  exhaustively verified, `0` violations, Debug == RS == RF bit-exact) plus full **198/198**
+  v0.2.4 and **302/302** v0.2.3 regressions (**662** total oracle cases, **4,191/4,191**
+  forgeries rejected, **0** violations).
+See [`docs/hyper_sparse_and_aggr_cuts.md`](docs/hyper_sparse_and_aggr_cuts.md) and
+[`bench/V025_VERIFICATION.md`](bench/V025_VERIFICATION.md).
 
 ## Modules and implemented algorithms
 
@@ -738,6 +795,7 @@ See [`docs/dual_simplex_warmstart.md`](docs/dual_simplex_warmstart.md) and
 | `exact_cover.zig` | Opt-in checked-i128/i256 exact-rational 0–1 knapsack cover cuts, exact sequential lifting, independent `CoverProof.verify` replay, and atomic batch admission |
 | `exact_rc_fix.zig` | Opt-in checked-i128/i256 exact-rational reduced-cost variable fixing (strict `>` tie preservation, subtree restriction & cutoff certificates, `RcFixProof.verify`) |
 | `exact_mir.zig` | Opt-in checked-i128/i256 exact-rational 1-row MIR / c-MIR cuts over bounded mixed continuous/integer/binary rows, primitive integer scaling, `MirProof.verify`, atomic batch admission |
+| `exact_aggr_cuts.zig` | Opt-in checked-i128 exact-rational 2-row aggregated MIR / c-MIR cuts (coprime positive multipliers canceling bounded/free continuous slacks and shared integers), self-contained `AggrMirProof.verify` on the original unrelaxed MILP, `ClockGuard`, and OOM-atomic batch admission |
 | `exact_coeff_tighten.zig` | Opt-in checked-i128/i256 exact-rational 0–1 big-M / row coefficient tightening on `<=` / `>=` rows, `CoeffTightenProof.verify`, `Clock.now` immutability, OOM-atomic rollback |
 | `exact_conflict.zig` | Opt-in checked-i128/i256 exact-rational 0–1 conflict & probing implication graph (`ConflictEdgeProof`), Bron-Kerbosch clique cut separation (`CliqueProof.verify`), and zero-tolerance node propagation |
 | `exact_implied_bounds.zig` | Opt-in checked-i128/i256 exact-rational binary-conditional implied/variable bounds, primitive integer disaggregated VUB/VLB cuts (`ImpliedBoundProof.verify`), and global/node propagation |
@@ -746,7 +804,7 @@ See [`docs/dual_simplex_warmstart.md`](docs/dual_simplex_warmstart.md) and
 | `sparse_ldl.zig` | Deterministic quotient-graph AMD + iterative `etree` postordering, precomputed CSR row-wise reach, fundamental supernode detection, and allocation-free supernodal-fused regularized sparse $LDL^T$ factorization and zero-copy iterative refinement |
 | `barrier.zig` | Mehrotra/Nesterov–Todd & Homogeneous Self-Dual (HSD) LP/QP/SOC/rotated-SOC solver with sparse AMD/$LDL^T$ KKT; original-coordinate `BarrierCertificate`, zero-tolerance `InfeasibilityCertificate` (Farkas) and `UnboundednessCertificate` (recession + witness); `solveLpWithCrossover` convenience wrapper |
 | `crossover.zig` | Certified primal-dual interior-point-to-simplex LP crossover (`crossoverFromBarrier`, `crossoverFromPoint`, `solveLpWithCrossover`): sparse threshold-Markowitz LU (zero $O(m^2)$ dense buffers), primal/dual superbasic push, sparse revised simplex cleanup, full-rank `BasisCertificate`, and exact untouched `certificate.zig` LP proof verification |
-| `dual_simplex.zig` | Certified sparse revised Dual Simplex (`solveLp`, `reoptimizeFromBasis`, `reoptimizeWithAddedBoundsAndCuts`) with Harris two-pass Bound-Flipping Ratio Test (BFRT), Dual Steepest-Edge (DSE) pricing + periodic Bland fallback, sparse threshold-Markowitz LU + product-form sparse eta updates (zero $O(m^2)$ dense factor storage), full-rank `BasisCertificate` + `BoundedBasis`, exact Farkas / ray witnesses, and untouched `certificate.zig` authentication |
+| `dual_simplex.zig` | Certified hyper-sparse revised Dual Simplex (`solveLp`, `reoptimizeFromBasis`, `reoptimizeWithAddedBoundsAndCuts`) with Gilbert–Peierls topological DFS FTRAN/BTRAN, Markowitz minimum-degree bucket sparse LU, Forrest–Tomlin rank-1 updates, incremental Dual Steepest-Edge (DSE) pricing + periodic Bland fallback, Harris two-pass Bound-Flipping Ratio Test (BFRT), Banach verified-inverse `BasisCertificate` + `BoundedBasis`, exact Farkas / ray witnesses, and untouched `certificate.zig` authentication |
 | `certificate.zig` | Standalone LP numerical verification and allocation-free checked i128 rational Farkas, optimality, and primal-ray proof verification |
 | `rational_basis.zig` | Standalone checked-i128 dense/CSR reduced structural-basis recovery, owned projections, exact identity replay and outward binary64 enclosure |
 | `exact_gmi.zig` | Opt-in source-bound root & bounded-subtree exact GMI compiler, multi-round cut loop, exact primitive stored rows, full proof replay, atomic batch admission |

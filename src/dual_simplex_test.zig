@@ -2663,3 +2663,61 @@ test "dual_simplex v0.2.4 exhaustive OOM: Forrest-Tomlin updates, DSE refreshes,
     try std.testing.checkAllAllocationFailures(g, H.runFtDse, .{});
     try std.testing.checkAllAllocationFailures(g, H.run704f, .{});
 }
+
+test "dual_simplex v0.2.5 hyper-sparse Gilbert-Peierls vs dense FTRAN/BTRAN parity and Markowitz sparse LU on n=128" {
+    var m = ex.Model.init(g);
+    defer m.deinit();
+
+    const n: usize = 128;
+    for (0..n) |j| {
+        const cj = -@as(f64, @floatFromInt((j * 11 + 3) % 19 + 1)) / 4.0;
+        _ = try m.addVar(0.0, 2.0, cj);
+    }
+    for (0..n / 2) |i| {
+        const k = 2 * i;
+        if (k + 3 < n) {
+            _ = try m.addConstraint(&.{
+                .{ .variable = k, .coefficient = 1.0 },
+                .{ .variable = k + 1, .coefficient = 2.0 },
+                .{ .variable = k + 2, .coefficient = 1.0 },
+                .{ .variable = k + 3, .coefficient = 1.5 },
+            }, -ex.model.inf, 4.5);
+        }
+        if (i % 4 == 0 and k + 1 < n) {
+            _ = try m.addConstraint(&.{
+                .{ .variable = k, .coefficient = 1.0 },
+                .{ .variable = k + 1, .coefficient = 1.0 },
+            }, 1.0, 1.0);
+        }
+    }
+
+    var st_hyper = ds.Stats{};
+    var sol_hyper = try ds.solveLp(g, &m, .{
+        .tolerance = 1e-8,
+        .dual_tolerance = 1e-8,
+        .use_forrest_tomlin = true,
+        .use_hyper_sparse = true,
+        .allow_cold_fallback = false,
+    }, &st_hyper);
+    defer sol_hyper.deinit();
+
+    var st_dense = ds.Stats{};
+    var sol_dense = try ds.solveLp(g, &m, .{
+        .tolerance = 1e-8,
+        .dual_tolerance = 1e-8,
+        .use_forrest_tomlin = true,
+        .use_hyper_sparse = false,
+        .allow_cold_fallback = false,
+    }, &st_dense);
+    defer sol_dense.deinit();
+
+    try std.testing.expectEqual(ds.Status.optimal, sol_hyper.status);
+    try std.testing.expectEqual(ds.Status.optimal, sol_dense.status);
+    try std.testing.expect(try sol_hyper.verify(&m, 1e-6));
+    try std.testing.expect(try sol_dense.verify(&m, 1e-6));
+    try std.testing.expectEqual(@as(u64, @bitCast(sol_dense.objective)), @as(u64, @bitCast(sol_hyper.objective)));
+    try std.testing.expectEqual(st_dense.phase2_pivots, st_hyper.phase2_pivots);
+    try std.testing.expect(st_hyper.ftran_sparse_calls > 0);
+    try std.testing.expect(st_hyper.btran_sparse_calls > 0);
+    try std.testing.expect(st_hyper.lu_nnz > 0);
+}

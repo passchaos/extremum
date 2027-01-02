@@ -1,5 +1,5 @@
 //! Pure Zig 0.16 mathematical programming module, zero external dependencies.
-pub const version = "0.2.4";
+pub const version = "0.2.5";
 pub const sparse = @import("sparse.zig");
 pub const sparse_ldl = @import("sparse_ldl.zig");
 pub const certificate = @import("certificate.zig");
@@ -15,9 +15,11 @@ pub const certificate = @import("certificate.zig");
 /// exact_implied_bounds, checked exact 0-1 knapsack cover cuts + lifting live
 /// in exact_cover, checked exact reduced-cost variable fixing lives in
 /// exact_rc_fix, checked exact 1-row MIR/c-MIR cuts live in exact_mir,
+/// checked exact 2-row aggregated MIR/c-MIR cuts live in exact_aggr_cuts,
 /// certified Mehrotra/Nesterov-Todd LP/QP/SOCP/RSOCP interior-point barrier
 /// solver lives in barrier, barrier-to-simplex crossover lives in crossover,
-/// and certified sparse Dual Simplex (Forrest-Tomlin LU, BFRT, DSE) lives in
+/// and certified hyper-sparse Dual Simplex (Gilbert-Peierls DFS FTRAN/BTRAN,
+/// Markowitz degree-bucket LU, Forrest-Tomlin updates, BFRT, DSE) lives in
 /// dual_simplex.
 pub const rational_basis = @import("rational_basis.zig");
 pub const simplex = @import("simplex.zig");
@@ -32,6 +34,7 @@ pub const exact_heuristic = @import("exact_heuristic.zig");
 pub const exact_lns = @import("exact_lns.zig");
 pub const exact_cover = @import("exact_cover.zig");
 pub const exact_mir = @import("exact_mir.zig");
+pub const exact_aggr_cuts = @import("exact_aggr_cuts.zig");
 pub const exact_rc_fix = @import("exact_rc_fix.zig");
 pub const exact_gmi = @import("exact_gmi.zig");
 pub const rational_dual = @import("rational_dual.zig");
@@ -57,6 +60,7 @@ test {
     _ = @import("exact_cover_test.zig");
     _ = @import("exact_rc_fix_test.zig");
     _ = @import("exact_mir_test.zig");
+    _ = @import("exact_aggr_cuts_test.zig");
     _ = @import("sparse_ldl_test.zig");
     _ = @import("barrier_test.zig");
     _ = @import("crossover_test.zig");

@@ -13,6 +13,7 @@ const exact_cover = @import("exact_cover.zig");
 const exact_heuristic = @import("exact_heuristic.zig");
 const exact_lns = @import("exact_lns.zig");
 const exact_mir = @import("exact_mir.zig");
+const exact_aggr_cuts = @import("exact_aggr_cuts.zig");
 const exact_rc_fix = @import("exact_rc_fix.zig");
 const exact_gmi = @import("exact_gmi.zig");
 const rational_dual = @import("rational_dual.zig");
@@ -59,6 +60,13 @@ pub const Options = struct {
     exact_mir_node_max_depth: usize = 0,
     exact_mir_node_max_rounds: usize = 1,
     exact_mir_options: exact_mir.Options = .{},
+    /// Opt-in exact-rational 2-row aggregated MIR/c-MIR cuts verified on the original
+    /// unrelaxed MILP (default false, leaving v0.2.4 defaults 100% bit-compatible).
+    exact_aggr_cuts: bool = false,
+    exact_aggr_cuts_max_rounds: usize = 2,
+    exact_aggr_cuts_node_max_depth: usize = 0,
+    exact_aggr_cuts_node_max_rounds: usize = 1,
+    exact_aggr_cuts_options: exact_aggr_cuts.Options = .{},
     exact_rc_fix: bool = false,
     exact_rc_fix_max_depth: usize = 4,
     exact_rc_fix_options: exact_rc_fix.Options = .{},
@@ -97,6 +105,7 @@ pub const Solution = struct {
     exact_lns_stats: exact_lns.Stats = .{},
     exact_cover_stats: exact_cover.Stats = .{},
     exact_mir_stats: exact_mir.Stats = .{},
+    exact_aggr_cuts_stats: exact_aggr_cuts.Stats = .{},
     exact_rc_fix_stats: exact_rc_fix.Stats = .{},
     exact_gmi_stats: exact_gmi.Stats = .{},
     exact_dual_stats: rational_dual.Stats = .{},
@@ -380,6 +389,15 @@ fn mirElapsed(o: exact_mir.Options, start: i128) u64 {
     const d = subtraction[0];
     return if (d > 0) @intCast(@min(d, std.math.maxInt(u64))) else 0;
 }
+fn aggrCutsClockNow(o: exact_aggr_cuts.Options) i128 {
+    return if (o.clock) |c| c.now(c.context) else 0;
+}
+fn aggrCutsElapsed(o: exact_aggr_cuts.Options, start: i128) u64 {
+    const subtraction = @subWithOverflow(aggrCutsClockNow(o), start);
+    if (subtraction[1] != 0) return 0;
+    const d = subtraction[0];
+    return if (d > 0) @intCast(@min(d, std.math.maxInt(u64))) else 0;
+}
 fn rcFixClockNow(o: exact_rc_fix.Options) i128 {
     return if (o.clock) |c| c.now(c.context) else 0;
 }
@@ -637,7 +655,7 @@ fn children(
 
     const basis = if (parent_lp.proof.basis) |*b| b else null;
     const p_dual_basis: ?*const dual_simplex.BoundedBasis = if (parent.dual_basis) |*db| db else null;
-    const wdr = o.exact_mir or o.exact_rc_fix or o.exact_coeff_tighten or o.exact_primal_heuristic or o.exact_rins_dins or o.exact_conflict_clique or o.exact_implied_bounds or o.use_sparse_dual_reopt or o.use_barrier_crossover_root;
+    const wdr = o.exact_mir or o.exact_aggr_cuts or o.exact_rc_fix or o.exact_coeff_tighten or o.exact_primal_heuristic or o.exact_rins_dins or o.exact_conflict_clique or o.exact_implied_bounds or o.use_sparse_dual_reopt or o.use_barrier_crossover_root;
     var jobs = [_]Job{
         .{ .m = &left, .basis = basis, .dual_basis = p_dual_basis, .use_sparse_dual = o.use_sparse_dual_reopt, .tolerance = parent.relax_tolerance, .warm_drift_retry = wdr },
         .{ .m = &right, .basis = basis, .dual_basis = p_dual_basis, .use_sparse_dual = o.use_sparse_dual_reopt, .tolerance = parent.relax_tolerance, .warm_drift_retry = wdr },
@@ -789,6 +807,7 @@ fn solveInternal(original: *const model.Model, o: Options) !Solution {
                             .exact_lns_stats = red_sol.exact_lns_stats,
                             .exact_cover_stats = red_sol.exact_cover_stats,
                             .exact_mir_stats = red_sol.exact_mir_stats,
+                            .exact_aggr_cuts_stats = red_sol.exact_aggr_cuts_stats,
                             .exact_rc_fix_stats = red_sol.exact_rc_fix_stats,
                             .exact_gmi_stats = red_sol.exact_gmi_stats,
                             .exact_dual_stats = red_sol.exact_dual_stats,
@@ -827,6 +846,7 @@ fn solveInternal(original: *const model.Model, o: Options) !Solution {
                                             .exact_lns_stats = red_sol.exact_lns_stats,
                                             .exact_cover_stats = red_sol.exact_cover_stats,
                                             .exact_mir_stats = red_sol.exact_mir_stats,
+                                            .exact_aggr_cuts_stats = red_sol.exact_aggr_cuts_stats,
                                             .exact_rc_fix_stats = red_sol.exact_rc_fix_stats,
                                             .exact_gmi_stats = red_sol.exact_gmi_stats,
                                             .exact_dual_stats = red_sol.exact_dual_stats,
@@ -870,6 +890,7 @@ fn solveCore(original: *const model.Model, o: Options) !Solution {
     var lns_stats = exact_lns.Stats{};
     var cover_stats = exact_cover.Stats{};
     var mir_stats = exact_mir.Stats{};
+    var aggr_cuts_stats = exact_aggr_cuts.Stats{};
     var rc_fix_stats = exact_rc_fix.Stats{};
     var exact_stats = exact_gmi.Stats{};
     var dual_stats = rational_dual.Stats{};
@@ -877,6 +898,7 @@ fn solveCore(original: *const model.Model, o: Options) !Solution {
     var barrier_root_stats = crossover.Stats{};
     const gmi_start = if (o.exact_gmi) gmiClockNow(o.exact_gmi_options) else 0;
     const mir_start = if (o.exact_mir) mirClockNow(o.exact_mir_options) else 0;
+    const aggr_cuts_start = if (o.exact_aggr_cuts) aggrCutsClockNow(o.exact_aggr_cuts_options) else 0;
     const rc_fix_start = if (o.exact_rc_fix) rcFixClockNow(o.exact_rc_fix_options) else 0;
     const heuristic_start = if (o.exact_primal_heuristic) heuristicClockNow(o.exact_heuristic_options) else 0;
     const lns_start = if (o.exact_rins_dins) lnsClockNow(o.exact_lns_options) else 0;
@@ -919,6 +941,7 @@ fn solveCore(original: *const model.Model, o: Options) !Solution {
                     .exact_lns_stats = lns_stats,
                     .exact_cover_stats = cover_stats,
                     .exact_mir_stats = mir_stats,
+                    .exact_aggr_cuts_stats = aggr_cuts_stats,
                     .exact_rc_fix_stats = rc_fix_stats,
                     .exact_gmi_stats = exact_stats,
                     .exact_dual_stats = dual_stats,
@@ -977,6 +1000,7 @@ fn solveCore(original: *const model.Model, o: Options) !Solution {
                     .exact_heuristic_stats = heuristic_stats,
                     .exact_cover_stats = cover_stats,
                     .exact_mir_stats = mir_stats,
+                    .exact_aggr_cuts_stats = aggr_cuts_stats,
                     .exact_rc_fix_stats = rc_fix_stats,
                     .exact_gmi_stats = exact_stats,
                     .exact_dual_stats = dual_stats,
@@ -1017,6 +1041,7 @@ fn solveCore(original: *const model.Model, o: Options) !Solution {
                     .exact_lns_stats = lns_stats,
                     .exact_cover_stats = cover_stats,
                     .exact_mir_stats = mir_stats,
+                    .exact_aggr_cuts_stats = aggr_cuts_stats,
                     .exact_rc_fix_stats = rc_fix_stats,
                     .exact_gmi_stats = exact_stats,
                     .exact_dual_stats = dual_stats,
@@ -1154,6 +1179,37 @@ fn solveCore(original: *const model.Model, o: Options) !Solution {
                 root_dual_basis = fresh.dual_basis;
             }
         }
+        if (o.exact_aggr_cuts and o.exact_aggr_cuts_max_rounds > 0) {
+            for (0..o.exact_aggr_cuts_max_rounds) |round| {
+                if (relax.status != .optimal or isIntegral(&root, &relax)) break;
+                if (round > 0 and round >= o.max_nodes) {
+                    aggr_cuts_stats.stopped_budget += 1;
+                    break;
+                }
+                if (o.exact_aggr_cuts_options.max_time_ns) |budget_ns| {
+                    if (o.exact_aggr_cuts_options.clock != null and aggrCutsElapsed(o.exact_aggr_cuts_options, aggr_cuts_start) >= budget_ns) {
+                        aggr_cuts_stats.stopped_budget += 1;
+                        break;
+                    }
+                }
+                const remaining = o.exact_aggr_cuts_options.max_total_cuts -| aggr_cuts_stats.admitted;
+                const limit = @min(o.exact_aggr_cuts_options.max_cuts_per_round, remaining);
+                if (limit == 0) {
+                    aggr_cuts_stats.stopped_budget += 1;
+                    break;
+                }
+                aggr_cuts_stats.rounds += 1;
+                const added = try exact_aggr_cuts.separateVerifiedOnOriginal(&root, original, &relax, limit, o.exact_aggr_cuts_options, &aggr_cuts_stats);
+                if (added == 0) break;
+                cuts += added;
+                const rdb_ptr: ?*const dual_simplex.BoundedBasis = if (root_dual_basis) |*db| db else null;
+                const fresh = try solveNodeRelaxation(&root, lp_options, null, rdb_ptr, o.use_sparse_dual_reopt, true, &dual_reopt_stats);
+                relax.deinit();
+                if (root_dual_basis) |*db| db.deinit();
+                relax = fresh.lp;
+                root_dual_basis = fresh.dual_basis;
+            }
+        }
         if (o.exact_gmi and o.exact_gmi_max_rounds > 0) {
             for (0..o.exact_gmi_max_rounds) |round| {
                 if (relax.status != .optimal or isIntegral(&root, &relax)) break;
@@ -1225,13 +1281,14 @@ fn solveCore(original: *const model.Model, o: Options) !Solution {
         .up_obs = up_obs,
         .gmi_start = gmi_start,
         .mir_start = mir_start,
+        .aggr_cuts_start = aggr_cuts_start,
         .rc_fix_start = rc_fix_start,
         .heuristic_start = heuristic_start,
         .lns_start = lns_start,
     };
     const cg_ptr: ?*const exact_conflict.ConflictGraph = if (conflict_graph_owned) |*cg| cg else null;
     const ib_ptr: ?*const exact_implied_bounds.ImpliedBoundTable = if (implied_table_owned) |*tbl| tbl else null;
-    var result = try search(original, rc_base, o, g, &queue, x, &incumbent, &bound, &nodes, &serial, &bstate, &cuts, cg_ptr, &conflict_stats, ib_ptr, &implied_bounds_stats, &heuristic_stats, &lns_stats, root_lp_x_owned, &mir_stats, &rc_fix_stats, &exact_stats, &dual_stats, &dual_reopt_stats);
+    var result = try search(original, rc_base, o, g, &queue, x, &incumbent, &bound, &nodes, &serial, &bstate, &cuts, cg_ptr, &conflict_stats, ib_ptr, &implied_bounds_stats, &heuristic_stats, &lns_stats, root_lp_x_owned, &mir_stats, &aggr_cuts_stats, &rc_fix_stats, &exact_stats, &dual_stats, &dual_reopt_stats);
     result.exact_presolve_stats = presolve_stats;
     result.exact_coeff_tighten_stats = coeff_tighten_stats;
     result.exact_conflict_stats = conflict_stats;
@@ -1240,6 +1297,7 @@ fn solveCore(original: *const model.Model, o: Options) !Solution {
     result.exact_lns_stats = lns_stats;
     result.exact_cover_stats = cover_stats;
     result.exact_mir_stats = mir_stats;
+    result.exact_aggr_cuts_stats = aggr_cuts_stats;
     result.exact_rc_fix_stats = rc_fix_stats;
     result.exact_gmi_stats = exact_stats;
     result.exact_dual_stats = dual_stats;
@@ -1380,7 +1438,7 @@ fn dive(node: *const Node, original: *const model.Model, o: Options, x: []f64, i
         if (target < lp.x[j]) v.upper = target else v.lower = target;
         const warm = if (lp.proof.basis) |*b| b else null;
         const warm_db: ?*const dual_simplex.BoundedBasis = if (cur_db) |*db| db else null;
-        const wdr = o.exact_mir or o.exact_rc_fix or o.exact_coeff_tighten or o.exact_primal_heuristic or o.exact_rins_dins or o.exact_conflict_clique or o.exact_implied_bounds or o.use_sparse_dual_reopt or o.use_barrier_crossover_root;
+        const wdr = o.exact_mir or o.exact_aggr_cuts or o.exact_rc_fix or o.exact_coeff_tighten or o.exact_primal_heuristic or o.exact_rins_dins or o.exact_conflict_clique or o.exact_implied_bounds or o.use_sparse_dual_reopt or o.use_barrier_crossover_root;
         const next = try solveNodeRelaxation(&m, .{ .tolerance = node.relax_tolerance }, warm, warm_db, o.use_sparse_dual_reopt, wdr, dual_reopt_stats);
         lp.deinit();
         if (cur_db) |*db| db.deinit();
@@ -1397,6 +1455,7 @@ const BranchState = struct {
     up_obs: []usize,
     gmi_start: i128,
     mir_start: i128,
+    aggr_cuts_start: i128,
     rc_fix_start: i128,
     heuristic_start: i128,
     lns_start: i128,
@@ -1495,7 +1554,7 @@ fn chooseBranchCandidate(node: *const Node, o: Options, bstate: *const BranchSta
     return chosen;
 }
 
-fn search(original: *const model.Model, rc_base: *const model.Model, o: Options, g: Allocator, queue: *std.ArrayList(Node), x: []f64, incumbent: *f64, bound: *f64, nodes: *usize, serial: *usize, bstate: *BranchState, cuts: *usize, conflict_graph: ?*const exact_conflict.ConflictGraph, conflict_stats: *exact_conflict.Stats, implied_table: ?*const exact_implied_bounds.ImpliedBoundTable, implied_stats: *exact_implied_bounds.Stats, heuristic_stats: *exact_heuristic.Stats, lns_stats: *exact_lns.Stats, root_lp_x: ?[]const f64, mir_stats: *exact_mir.Stats, rc_fix_stats: *exact_rc_fix.Stats, exact_stats: *exact_gmi.Stats, dual_stats: *rational_dual.Stats, dual_reopt_stats: *dual_simplex.Stats) !Solution {
+fn search(original: *const model.Model, rc_base: *const model.Model, o: Options, g: Allocator, queue: *std.ArrayList(Node), x: []f64, incumbent: *f64, bound: *f64, nodes: *usize, serial: *usize, bstate: *BranchState, cuts: *usize, conflict_graph: ?*const exact_conflict.ConflictGraph, conflict_stats: *exact_conflict.Stats, implied_table: ?*const exact_implied_bounds.ImpliedBoundTable, implied_stats: *exact_implied_bounds.Stats, heuristic_stats: *exact_heuristic.Stats, lns_stats: *exact_lns.Stats, root_lp_x: ?[]const f64, mir_stats: *exact_mir.Stats, aggr_cuts_stats: *exact_aggr_cuts.Stats, rc_fix_stats: *exact_rc_fix.Stats, exact_stats: *exact_gmi.Stats, dual_stats: *rational_dual.Stats, dual_reopt_stats: *dual_simplex.Stats) !Solution {
     var status: Status = .optimal;
     while (queue.items.len > 0) {
         var best: usize = 0;
@@ -1536,6 +1595,57 @@ fn search(original: *const model.Model, rc_base: *const model.Model, o: Options,
                     const added = try exact_mir.separate(&node.m, &node.lp.?, limit, o.exact_mir_options, mir_stats);
                     if (added == 0) break;
                     mir_stats.node_admitted += added;
+                    cuts.* += added;
+                    const ndb: ?*const dual_simplex.BoundedBasis = if (node.dual_basis) |*db| db else null;
+                    const fresh = try solveNodeRelaxation(&node.m, .{ .tolerance = node.relax_tolerance }, null, ndb, o.use_sparse_dual_reopt, true, dual_reopt_stats);
+                    node.lp.?.deinit();
+                    if (node.dual_basis) |*db| db.deinit();
+                    node.lp = fresh.lp;
+                    node.dual_basis = fresh.dual_basis;
+                    nodes.* += 1;
+                    if (node.lp.?.status == .infeasible) {
+                        _ = try relaxationBoundForNode(&node.m, &node.lp.?, o, dual_stats);
+                        break;
+                    }
+                    if (node.lp.?.status != .optimal) break;
+                    const tightened_bound = try relaxationBoundForNode(&node.m, &node.lp.?, o, dual_stats);
+                    node.lower_bound = @max(node.lower_bound, tightened_bound);
+                    if (closesGap(node.lower_bound, incumbent.*, o.tolerance)) break;
+                }
+            }
+            if (node.lp.?.status == .infeasible) {
+                if (node.rc_cutoff_cap != model.inf) bound.* = @min(bound.*, node.rc_cutoff_cap);
+                continue;
+            }
+        }
+
+        // Opt-in bounded subtree node exact 2-row aggregated MIR cuts (depth in 1..exact_aggr_cuts_node_max_depth),
+        // verified directly on the ORIGINAL unrelaxed MILP so every admitted cut is globally valid.
+        if (o.exact_aggr_cuts and node.depth > 0 and node.depth <= o.exact_aggr_cuts_node_max_depth and o.exact_aggr_cuts_node_max_rounds > 0 and node.lp.?.status == .optimal) {
+            if (!closesGap(node.lower_bound, incumbent.*, o.tolerance) and !isIntegral(&node.m, &node.lp.?)) {
+                for (0..o.exact_aggr_cuts_node_max_rounds) |_| {
+                    if (node.lp.?.status != .optimal or isIntegral(&node.m, &node.lp.?)) break;
+                    if (nodes.* >= o.max_nodes) {
+                        aggr_cuts_stats.stopped_budget += 1;
+                        break;
+                    }
+                    if (o.exact_aggr_cuts_options.max_time_ns) |budget_ns| {
+                        if (o.exact_aggr_cuts_options.clock != null and aggrCutsElapsed(o.exact_aggr_cuts_options, bstate.aggr_cuts_start) >= budget_ns) {
+                            aggr_cuts_stats.stopped_budget += 1;
+                            break;
+                        }
+                    }
+                    const remaining = o.exact_aggr_cuts_options.max_total_cuts -| aggr_cuts_stats.admitted;
+                    const limit = @min(o.exact_aggr_cuts_options.max_cuts_per_round, remaining);
+                    if (limit == 0) {
+                        aggr_cuts_stats.stopped_budget += 1;
+                        break;
+                    }
+                    aggr_cuts_stats.rounds += 1;
+                    aggr_cuts_stats.node_rounds += 1;
+                    const added = try exact_aggr_cuts.separateVerifiedOnOriginal(&node.m, original, &node.lp.?, limit, o.exact_aggr_cuts_options, aggr_cuts_stats);
+                    if (added == 0) break;
+                    aggr_cuts_stats.node_admitted += added;
                     cuts.* += added;
                     const ndb: ?*const dual_simplex.BoundedBasis = if (node.dual_basis) |*db| db else null;
                     const fresh = try solveNodeRelaxation(&node.m, .{ .tolerance = node.relax_tolerance }, null, ndb, o.use_sparse_dual_reopt, true, dual_reopt_stats);
@@ -1806,7 +1916,7 @@ fn search(original: *const model.Model, rc_base: *const model.Model, o: Options,
                 var recorded = repaired.status == .optimal and record(original, repaired.x, o.tolerance, x, incumbent);
                 // Keep exact-disabled behavior byte-for-byte unchanged. This is
                 // an opt-in incumbent heuristic, not a weaker numerical gate.
-                if (!recorded and (o.exact_gmi or o.exact_presolve or o.exact_probe or o.exact_coeff_tighten or o.exact_primal_heuristic or o.exact_rins_dins or o.exact_conflict_clique or o.exact_implied_bounds or o.exact_cover or o.exact_mir or o.exact_rc_fix or o.use_sparse_dual_reopt or o.use_barrier_crossover_root) and repaired.status == .optimal)
+                if (!recorded and (o.exact_gmi or o.exact_presolve or o.exact_probe or o.exact_coeff_tighten or o.exact_primal_heuristic or o.exact_rins_dins or o.exact_conflict_clique or o.exact_implied_bounds or o.exact_cover or o.exact_mir or o.exact_aggr_cuts or o.exact_rc_fix or o.use_sparse_dual_reopt or o.use_barrier_crossover_root) and repaired.status == .optimal)
                     recorded = try recordContinuousNeighbors(original, repaired.x, x, incumbent);
                 if (!recorded and o.exact_dual_bound and allIntegersFixed(&node.m, rounded)) {
                     if (repaired.status == .infeasible) {

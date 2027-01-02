@@ -89,4 +89,10 @@ pub fn build(b: *std.Build) void {
     const run_v024 = b.addRunArtifact(v024_bench);
     if (b.args) |args| run_v024.addArgs(args);
     b.step("bench-v024", "Measure v0.2.4 Forrest-Tomlin+DSE dual simplex and certified exact presolve").dependOn(&run_v024.step);
+    const v025_example = b.addExecutable(.{ .name = "extremum-hypersparse-aggr-cuts-example", .root_module = b.createModule(.{ .root_source_file = b.path("examples/hypersparse_aggr_cuts.zig"), .target = target, .optimize = optimize, .imports = &.{.{ .name = "extremum", .module = mod }} }) });
+    b.step("example-hypersparse-aggr-cuts", "Run a public v0.2.5 hyper-sparse dual simplex and exact 2-row aggregated MIR consumer").dependOn(&b.addRunArtifact(v025_example).step);
+    const v025_bench = b.addExecutable(.{ .name = "extremum-v025-bench", .root_module = b.createModule(.{ .root_source_file = b.path("bench/v025.zig"), .target = target, .optimize = optimize, .imports = &.{.{ .name = "extremum", .module = mod }} }) });
+    const run_v025 = b.addRunArtifact(v025_bench);
+    if (b.args) |args| run_v025.addArgs(args);
+    b.step("bench-v025", "Measure v0.2.5 Gilbert-Peierls hyper-sparse dual simplex, Markowitz LU, and 2-row aggregated MIR cuts").dependOn(&run_v025.step);
 }
