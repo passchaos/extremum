@@ -1,4 +1,4 @@
-# extremum 0.2.3
+# extremum 0.2.4
 
 **MILP safety erratum:** do not rely on v0.1.0 (`6fa047f`) MILP results.
 Independent adversarial review found an invalid cover cut from rounded sums,
@@ -667,6 +667,61 @@ in exact `Fraction` arithmetic, strict Farkas/ray proofs, and bit-exact identica
 Debug/ReleaseSafe/ReleaseFast records. The 18 forged algebra witnesses separately
 prove exact singular rank or true rational dual-sign violations and require the
 stronger verifier to reject; they are not misreported as successful cold solves.
+
+## Forrest–Tomlin LU, incremental DSE & certified exact-rational presolve (v0.2.4)
+
+Extends v0.2.3's certified sparse Dual Simplex and opt-in MILP pipeline while keeping
+`src/certificate.zig` strictly untouched (`329` lines), `.dependencies = .{}`, zero C/FFI,
+and all default solver options bit-compatible with v0.2.3:
+
+- **Closure of `704f` numerical edge cases (`src/dual_simplex.zig`)**:
+  guards `if (e.z[j] != 0.0)` before `std.math.ldexp(e.z[j], shift)` (avoiding Zig 0.16.0's
+  `ldexp(0.0, shift >= 54) -> 2^(shift-1077)` artifact on `|c^T z| <= 2^-60` rays), adds
+  exact power-of-two ray scaling for `m_orig == 0` tiny negative/positive unbounded costs,
+  and initializes `runZeroCostFeasibility` at an exact dyadic all-logical corner with
+  `primal_tol = 0.0`.
+- **Sparse Forrest–Tomlin Rank-1 LU Updates & Incremental DSE (`extremum.dual_simplex`)**:
+  flat-pool sparse Forrest–Tomlin updates (`use_forrest_tomlin: bool = true`) with atomic
+  OOM-safe pool reservation, O(1) lazy row elimination, and multiplier/pivot-drift
+  refactorization triggers; exact-formula incremental Dual Steepest-Edge weight updates
+  with `1e-4` floor, drift tracking, and periodic `dse_refresh_interval` refresh. Every
+  final termination and warm-basis admission refactorizes fresh (`lu.updateCount() == 0`)
+  and passes through unchanged Banach `certifyBasisInverse` + unchanged `src/certificate.zig`.
+- **Opt-In Certified Exact-Rational LP/MILP Structural Presolve & Postsolve
+  (`extremum.exact_presolve`, `dual_simplex.Options.exact_presolve = false`,
+  `milp.Options.exact_structural_presolve = false`)**:
+  checked `i128` rational reductions (fixed variables, empty/redundant/forcing rows,
+  singleton rows, doubleton equality substitution, parallel/duplicate rows, dual-implied
+  forcing, pairwise dominated columns, implied-free substitution) with zero silent float
+  rounding (`toF64Exact()` fail-closed on overflow/non-dyadic values). Exact primal, dual,
+  reduced-cost, basis, Farkas, and recession-ray postsolve is independently certified on
+  the **ORIGINAL unpresolved model** by unchanged `src/certificate.zig` + `certifyBasisInverse`
+  (LP) and zero-tolerance `milp.feasible(original, x, 0.0, true)` (MILP), falling back
+  cleanly to unpresolved solve if postsolve verification ever fails.
+
+```sh
+$ZIG build example-presolve-ft-dual -Doptimize=ReleaseSafe
+$ZIG build bench-v024 -Doptimize=ReleaseFast
+python3 bench/fraction_v024.py --zig "$ZIG"
+```
+
+On paired interleaved ReleaseFast CPU benchmarks (5 repeats, every solve certified):
+- **Cross-version vs frozen `v0.2.3`**: `SparseLP64..1024` track within `0.98x–1.00x`
+  (`SparseLP1024`: `88.966 -> 90.021 ms`, `608 -> 604` pivots; ~79% of wall time is the
+  unchanged Banach + dense canonical certificate floor); LP `exact_presolve` cuts pivots
+  **~4.95x** across `PresolveLP120..960` (`PresolveLP120`: **0.94x** small-LP overhead;
+  `PresolveLP480`: **1.02x**; `PresolveLP960`: **1.09x**, `83.660 -> 76.600 ms`, `790 -> 160`
+  pivots); MILP `exact_structural_presolve` speeds up `PresolveMILP100` by **6.28x**
+  (`99.587 -> 15.861 ms`, `23 -> 11` nodes) and `PresolveMILP200` by **5.81x**
+  (`199.118 -> 34.300 ms`, `21 -> 11` nodes) vs frozen `v0.2.3` (and **4.01x / 7.00x** vs
+  baseline MILP; `SparseMILP256` remains **2.01x** vs baseline MILP).
+- **Qualification**: **297/297** tests passing with **0 leaks** across Debug, ReleaseSafe,
+  and ReleaseFast; **13/13** ReleaseSafe examples (`39/39` steps); static ReleaseSafe CLI
+  (`0.2.4`, `NO_INTERP_NO_DYNAMIC`); **198/198** v0.2.4 Python `Fraction` oracle cases
+  (`886/886` forgeries + `18/18` singular rejected, `0` violations, Debug == RS == RF
+  bit-exact) plus full **302/302** v0.2.3 regression (`2,153/2,153` forgeries, `0` violations).
+See [`docs/presolve_and_ft_updates.md`](docs/presolve_and_ft_updates.md) and
+[`bench/V024_VERIFICATION.md`](bench/V024_VERIFICATION.md).
 Full fresh-cache qualification passes **281/281** tests in all three modes (0 leaks),
 **12/12** ReleaseSafe examples, and the static ReleaseSafe CLI.
 See [`docs/dual_simplex_warmstart.md`](docs/dual_simplex_warmstart.md) and

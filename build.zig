@@ -83,4 +83,10 @@ pub fn build(b: *std.Build) void {
     const run_v023 = b.addRunArtifact(v023_bench);
     if (b.args) |args| run_v023.addArgs(args);
     b.step("bench-v023", "Measure v0.2.3 sparse dual simplex cold/warm reoptimization and opt-in MILP").dependOn(&run_v023.step);
+    const v024_example = b.addExecutable(.{ .name = "extremum-presolve-ft-dual-example", .root_module = b.createModule(.{ .root_source_file = b.path("examples/presolve_ft_dual.zig"), .target = target, .optimize = optimize, .imports = &.{.{ .name = "extremum", .module = mod }} }) });
+    b.step("example-presolve-ft-dual", "Run a public v0.2.4 Forrest-Tomlin dual simplex and exact presolve consumer").dependOn(&b.addRunArtifact(v024_example).step);
+    const v024_bench = b.addExecutable(.{ .name = "extremum-v024-bench", .root_module = b.createModule(.{ .root_source_file = b.path("bench/v024.zig"), .target = target, .optimize = optimize, .imports = &.{.{ .name = "extremum", .module = mod }} }) });
+    const run_v024 = b.addRunArtifact(v024_bench);
+    if (b.args) |args| run_v024.addArgs(args);
+    b.step("bench-v024", "Measure v0.2.4 Forrest-Tomlin+DSE dual simplex and certified exact presolve").dependOn(&run_v024.step);
 }

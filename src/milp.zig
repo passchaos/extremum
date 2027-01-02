@@ -17,6 +17,7 @@ const exact_rc_fix = @import("exact_rc_fix.zig");
 const exact_gmi = @import("exact_gmi.zig");
 const rational_dual = @import("rational_dual.zig");
 const rational_presolve = @import("rational_presolve.zig");
+const exact_presolve = @import("exact_presolve.zig");
 const crossover = @import("crossover.zig");
 const dual_simplex = @import("dual_simplex.zig");
 const Allocator = std.mem.Allocator;
@@ -73,6 +74,11 @@ pub const Options = struct {
     use_sparse_dual_reopt: bool = false,
     /// Opt-in interior-point barrier + certified crossover root LP engine (default false).
     use_barrier_crossover_root: bool = false,
+    /// Opt-in certified exact-rational structural MILP presolve (singleton/doubleton/forcing/
+    /// parallel/dual/dominated/implied-free reductions + zero-tolerance original postsolve;
+    /// default false, keeping v0.2.3 defaults 100% unchanged).
+    exact_structural_presolve: bool = false,
+    exact_structural_presolve_options: exact_presolve.Options = .{},
 };
 pub const Status = enum { optimal, infeasible, unbounded, node_limit };
 pub const Solution = struct {
@@ -96,6 +102,7 @@ pub const Solution = struct {
     exact_dual_stats: rational_dual.Stats = .{},
     dual_reopt_stats: dual_simplex.Stats = .{},
     barrier_root_stats: crossover.Stats = .{},
+    exact_structural_presolve_stats: exact_presolve.Stats = .{},
     pub fn deinit(s: *Solution) void {
         s.allocator.free(s.x);
         s.* = undefined;
@@ -728,6 +735,123 @@ pub fn solve(original: *const model.Model, o: Options) !Solution {
 fn solveInternal(original: *const model.Model, o: Options) !Solution {
     if (o.threads == 0 or o.max_nodes == 0 or !std.math.isFinite(o.tolerance) or o.tolerance <= 0) return error.InvalidOptions;
     if (original.quadratic.items.len != 0 or original.cones.items.len != 0) return error.NotLinear;
+    const g = original.allocator;
+    var struct_presolve_stats = exact_presolve.Stats{};
+    if (o.exact_structural_presolve) {
+        var pre_opts = o.exact_structural_presolve_options;
+        pre_opts.relax_integrality = false;
+        var pre_opt: ?exact_presolve.Result = exact_presolve.presolve(g, original, pre_opts, &struct_presolve_stats) catch |err| switch (err) {
+            error.OutOfMemory, error.SourceMutated => return err,
+            else => null,
+        };
+        if (pre_opt) |*pre| {
+            defer pre.deinit();
+            if (pre.status == .infeasible) {
+                const x_inf = try g.alloc(f64, original.variables.items.len);
+                @memset(x_inf, 0.0);
+                return .{
+                    .allocator = g,
+                    .status = .infeasible,
+                    .x = x_inf,
+                    .objective = model.inf,
+                    .best_bound = model.inf,
+                    .nodes = 0,
+                    .cuts = 0,
+                    .exact_structural_presolve_stats = struct_presolve_stats,
+                };
+            }
+            if (pre.status == .reduced) {
+                var red_opts = o;
+                red_opts.exact_structural_presolve = false;
+                const red_res = solveCore(&pre.reduced, red_opts) catch |err| switch (err) {
+                    error.OutOfMemory, error.SourceMutated => return err,
+                    else => null,
+                };
+                if (red_res) |red_val| {
+                    var red_sol = red_val;
+                    defer red_sol.deinit();
+                    if (red_sol.status == .infeasible) {
+                        const x_inf = try g.alloc(f64, original.variables.items.len);
+                        @memset(x_inf, 0.0);
+                        return .{
+                            .allocator = g,
+                            .status = .infeasible,
+                            .x = x_inf,
+                            .objective = model.inf,
+                            .best_bound = model.inf,
+                            .nodes = red_sol.nodes,
+                            .cuts = red_sol.cuts,
+                            .exact_presolve_stats = red_sol.exact_presolve_stats,
+                            .exact_coeff_tighten_stats = red_sol.exact_coeff_tighten_stats,
+                            .exact_conflict_stats = red_sol.exact_conflict_stats,
+                            .exact_implied_bounds_stats = red_sol.exact_implied_bounds_stats,
+                            .exact_heuristic_stats = red_sol.exact_heuristic_stats,
+                            .exact_lns_stats = red_sol.exact_lns_stats,
+                            .exact_cover_stats = red_sol.exact_cover_stats,
+                            .exact_mir_stats = red_sol.exact_mir_stats,
+                            .exact_rc_fix_stats = red_sol.exact_rc_fix_stats,
+                            .exact_gmi_stats = red_sol.exact_gmi_stats,
+                            .exact_dual_stats = red_sol.exact_dual_stats,
+                            .dual_reopt_stats = red_sol.dual_reopt_stats,
+                            .barrier_root_stats = red_sol.barrier_root_stats,
+                            .exact_structural_presolve_stats = struct_presolve_stats,
+                        };
+                    }
+                    if (red_sol.status == .optimal) {
+                        const x_orig_opt = pre.postsolvePrimal(g, red_sol.x) catch |err| switch (err) {
+                            error.OutOfMemory => return error.OutOfMemory,
+                            else => null,
+                        };
+                        if (x_orig_opt) |x_orig| {
+                            var xo_owned = true;
+                            errdefer if (xo_owned) g.free(x_orig);
+                            if (feasible(original, x_orig, 0.0, true)) {
+                                if (objective(original, x_orig)) |obj| {
+                                    if (red_sol.best_bound <= obj + o.tolerance * (1.0 + @abs(obj)) and
+                                        closesGap(red_sol.best_bound, obj, o.tolerance))
+                                    {
+                                        xo_owned = false;
+                                        return .{
+                                            .allocator = g,
+                                            .status = .optimal,
+                                            .x = x_orig,
+                                            .objective = obj,
+                                            .best_bound = @min(red_sol.best_bound, obj),
+                                            .nodes = red_sol.nodes,
+                                            .cuts = red_sol.cuts,
+                                            .exact_presolve_stats = red_sol.exact_presolve_stats,
+                                            .exact_coeff_tighten_stats = red_sol.exact_coeff_tighten_stats,
+                                            .exact_conflict_stats = red_sol.exact_conflict_stats,
+                                            .exact_implied_bounds_stats = red_sol.exact_implied_bounds_stats,
+                                            .exact_heuristic_stats = red_sol.exact_heuristic_stats,
+                                            .exact_lns_stats = red_sol.exact_lns_stats,
+                                            .exact_cover_stats = red_sol.exact_cover_stats,
+                                            .exact_mir_stats = red_sol.exact_mir_stats,
+                                            .exact_rc_fix_stats = red_sol.exact_rc_fix_stats,
+                                            .exact_gmi_stats = red_sol.exact_gmi_stats,
+                                            .exact_dual_stats = red_sol.exact_dual_stats,
+                                            .dual_reopt_stats = red_sol.dual_reopt_stats,
+                                            .barrier_root_stats = red_sol.barrier_root_stats,
+                                            .exact_structural_presolve_stats = struct_presolve_stats,
+                                        };
+                                    }
+                                }
+                            }
+                            g.free(x_orig);
+                            xo_owned = false;
+                        }
+                    }
+                }
+                struct_presolve_stats.postsolve_fallbacks += 1;
+            }
+        }
+    }
+    var result = try solveCore(original, o);
+    result.exact_structural_presolve_stats = struct_presolve_stats;
+    return result;
+}
+
+fn solveCore(original: *const model.Model, o: Options) !Solution {
     const g = original.allocator;
     var queue: std.ArrayList(Node) = .empty;
     defer {

@@ -2452,3 +2452,214 @@ test "dual_simplex exhaustive OOM: Banach certifyBasisInverse and 2-pass exact r
     };
     try std.testing.checkAllAllocationFailures(g, H.run, .{});
 }
+
+test "dual_simplex v0.2.4 704f edge cases: ldexp zero guard (|c^T z| <= 2^-60) and m_orig==0 tiny costs" {
+    // Edge Case 1: |c^T z| <= 2^-60 with zero entries in e.z (triggers Zig 0.16 ldexp(0.0, shift>=54) if unguarded!).
+    // Must certify strict .unbounded with allow_cold_fallback=false and exact 0.0 on unused ray entries.
+    {
+        var m = ex.Model.init(g);
+        defer m.deinit();
+        const tiny = std.math.ldexp(@as(f64, 1.0), -64); // 2^-64 << 2^-60
+        // x0 >= 0 with cost -2^-64 (unbounded ray direction e_0);
+        // x1 >= 0 with cost +1.0 (zero in recession ray! Must NOT become 2^(shift-1077)!)
+        // x2 in [0, 5] with cost 0.0 (zero in recession ray!)
+        _ = try m.addVar(0.0, ex.model.inf, -tiny);
+        _ = try m.addVar(0.0, ex.model.inf, 1.0);
+        _ = try m.addVar(0.0, 5.0, 0.0);
+        // Row constraining x1 + x2 <= 3 (x0 unconstrained above -> ray = (2^shift, 0, 0))
+        _ = try m.addConstraint(&.{
+            .{ .variable = 1, .coefficient = 1.0 },
+            .{ .variable = 2, .coefficient = 1.0 },
+        }, -ex.model.inf, 3.0);
+        // Second row: -x0 + x1 <= 2 (feasible along x0 -> +inf with x1 = 0, x2 = 0!)
+        _ = try m.addConstraint(&.{
+            .{ .variable = 0, .coefficient = -1.0 },
+            .{ .variable = 1, .coefficient = 1.0 },
+        }, -ex.model.inf, 2.0);
+
+        var st = ds.Stats{};
+        var sol = try ds.solveLp(g, &m, .{
+            .tolerance = 1e-8,
+            .dual_tolerance = 1e-8,
+            .allow_cold_fallback = false,
+        }, &st);
+        defer sol.deinit();
+
+        try std.testing.expectEqual(ds.Status.unbounded, sol.status);
+        try std.testing.expect(!st.used_cold_fallback);
+        try std.testing.expect(try sol.verify(&m, 1e-8));
+        try std.testing.expect(sol.lp.verify(1e-8));
+        // Zero entries must stay strictly 0.0 (not 2^(shift - 1077)!)
+        try std.testing.expectEqual(@as(f64, 0.0), sol.lp.proof.ray[sol.lp.canonical.first[1]]);
+        try std.testing.expectEqual(@as(f64, 0.0), sol.lp.proof.ray[sol.lp.canonical.first[2]]);
+        try std.testing.expect(sol.lp.proof.ray[sol.lp.canonical.first[0]] >= 1.0);
+    }
+
+    // Edge Case 2A: m_orig == 0 with tiny negative cost <= tol under allow_cold_fallback = false.
+    const tiny_costs = [_]f64{ -1e-12, -std.math.ldexp(@as(f64, 1.0), -60), -std.math.ldexp(@as(f64, 1.0), -100) };
+    for (tiny_costs) |c_neg| {
+        var m = ex.Model.init(g);
+        defer m.deinit();
+        _ = try m.addVar(0.0, ex.model.inf, c_neg);
+        _ = try m.addVar(0.0, 5.0, 1.0);
+
+        var st = ds.Stats{};
+        var sol = try ds.solveLp(g, &m, .{
+            .tolerance = 1e-8,
+            .dual_tolerance = 1e-8,
+            .allow_cold_fallback = false,
+        }, &st);
+        defer sol.deinit();
+
+        try std.testing.expectEqual(ds.Status.unbounded, sol.status);
+        try std.testing.expect(!st.used_cold_fallback);
+        try std.testing.expect(try sol.verify(&m, 1e-8));
+        try std.testing.expect(sol.lp.verify(1e-8));
+        try std.testing.expectEqual(@as(f64, 0.0), sol.lp.proof.ray[sol.lp.canonical.first[1]]);
+    }
+
+    // Edge Case 2B: m_orig == 0 with tiny POSITIVE cost and lower = -inf (free or upper-only var)!
+    {
+        var m = ex.Model.init(g);
+        defer m.deinit();
+        _ = try m.addVar(-ex.model.inf, 10.0, std.math.ldexp(@as(f64, 1.0), -64));
+
+        var st = ds.Stats{};
+        var sol = try ds.solveLp(g, &m, .{
+            .tolerance = 1e-8,
+            .dual_tolerance = 1e-8,
+            .allow_cold_fallback = false,
+        }, &st);
+        defer sol.deinit();
+
+        try std.testing.expectEqual(ds.Status.unbounded, sol.status);
+        try std.testing.expect(!st.used_cold_fallback);
+        try std.testing.expect(try sol.verify(&m, 1e-8));
+        try std.testing.expect(sol.lp.verify(1e-8));
+    }
+}
+
+test "dual_simplex v0.2.4 Forrest-Tomlin updates, refactorization, and incremental DSE parity" {
+    var m = ex.Model.init(g);
+    defer m.deinit();
+    const n: usize = 96;
+    for (0..n) |j| {
+        const cj = -@as(f64, @floatFromInt((j * 13 + 7) % 23 + 1)) / 4.0;
+        _ = try m.addVar(0.0, 2.0, cj);
+    }
+    for (0..n / 2) |i| {
+        const k = 2 * i;
+        if (k + 3 < n) {
+            _ = try m.addConstraint(&.{
+                .{ .variable = k, .coefficient = 1.0 },
+                .{ .variable = k + 1, .coefficient = 2.0 },
+                .{ .variable = k + 2, .coefficient = 1.0 },
+                .{ .variable = k + 3, .coefficient = 1.5 },
+            }, -ex.model.inf, 4.5);
+        }
+        if (i % 4 == 0 and k + 1 < n) {
+            _ = try m.addConstraint(&.{
+                .{ .variable = k, .coefficient = 1.0 },
+                .{ .variable = k + 1, .coefficient = 1.0 },
+            }, 1.0, 1.0);
+        }
+    }
+
+    // 1. Forrest-Tomlin + incremental DSE with tight refactor & DSE refresh intervals.
+    var st_ft = ds.Stats{};
+    var sol_ft = try ds.solveLp(g, &m, .{
+        .tolerance = 1e-8,
+        .dual_tolerance = 1e-8,
+        .use_forrest_tomlin = true,
+        .lu_max_updates = 8,
+        .dse_refresh_interval = 12,
+        .allow_cold_fallback = false,
+    }, &st_ft);
+    defer sol_ft.deinit();
+
+    try std.testing.expectEqual(ds.Status.optimal, sol_ft.status);
+    try std.testing.expect(!st_ft.used_cold_fallback);
+    try std.testing.expect(st_ft.ft_updates >= 20);
+    try std.testing.expect(st_ft.ft_refactors >= 3);
+    try std.testing.expect(st_ft.dse_updates >= 20);
+    try std.testing.expect(st_ft.dse_refreshes >= 2);
+    try std.testing.expect(try sol_ft.verify(&m, 1e-6));
+
+    // 2. Product-form eta mode + Dantzig pricing must match objective bit-tightly!
+    var st_eta = ds.Stats{};
+    var sol_eta = try ds.solveLp(g, &m, .{
+        .tolerance = 1e-8,
+        .dual_tolerance = 1e-8,
+        .use_forrest_tomlin = false,
+        .pricing = .bland,
+        .allow_cold_fallback = false,
+    }, &st_eta);
+    defer sol_eta.deinit();
+
+    try std.testing.expectEqual(ds.Status.optimal, sol_eta.status);
+    try std.testing.expectEqual(@as(usize, 0), st_eta.ft_updates);
+    try std.testing.expect(try sol_eta.verify(&m, 1e-6));
+    try std.testing.expectApproxEqAbs(sol_eta.objective, sol_ft.objective, 1e-9);
+}
+
+test "dual_simplex v0.2.4 exhaustive OOM: Forrest-Tomlin updates, DSE refreshes, and 704f ray scaling" {
+    const H = struct {
+        fn runFtDse(a: std.mem.Allocator) !void {
+            var m = ex.Model.init(a);
+            defer m.deinit();
+            const n: usize = 20;
+            for (0..n) |j| {
+                const cj = -@as(f64, @floatFromInt((j * 11 + 3) % 13 + 1)) / 4.0;
+                _ = try m.addVar(0.0, 2.0, cj);
+            }
+            for (0..n / 2) |i| {
+                const k = 2 * i;
+                if (k + 3 < n) {
+                    _ = try m.addConstraint(&.{
+                        .{ .variable = k, .coefficient = 1.0 },
+                        .{ .variable = k + 1, .coefficient = 2.0 },
+                        .{ .variable = k + 2, .coefficient = 1.0 },
+                        .{ .variable = k + 3, .coefficient = 1.5 },
+                    }, -ex.model.inf, 4.5);
+                }
+                if (i % 3 == 0 and k + 1 < n) {
+                    _ = try m.addConstraint(&.{
+                        .{ .variable = k, .coefficient = 1.0 },
+                        .{ .variable = k + 1, .coefficient = 1.0 },
+                    }, 1.0, 1.0);
+                }
+            }
+            var st = ds.Stats{};
+            var sol = try ds.solveLp(a, &m, .{
+                .tolerance = 1e-8,
+                .dual_tolerance = 1e-8,
+                .use_forrest_tomlin = true,
+                .lu_max_updates = 4,
+                .dse_refresh_interval = 4,
+                .allow_cold_fallback = false,
+            }, &st);
+            defer sol.deinit();
+            try std.testing.expectEqual(ds.Status.optimal, sol.status);
+            try std.testing.expect(st.ft_updates >= 4);
+            try std.testing.expect(st.dse_updates >= 4);
+            try std.testing.expect(try sol.verify(&m, 1e-6));
+        }
+
+        fn run704f(a: std.mem.Allocator) !void {
+            var m = ex.Model.init(a);
+            defer m.deinit();
+            _ = try m.addVar(0.0, ex.model.inf, -std.math.ldexp(@as(f64, 1.0), -64));
+            _ = try m.addVar(0.0, 5.0, 1.0);
+            var sol = try ds.solveLp(a, &m, .{
+                .tolerance = 1e-8,
+                .dual_tolerance = 1e-8,
+                .allow_cold_fallback = false,
+            }, null);
+            defer sol.deinit();
+            try std.testing.expectEqual(ds.Status.unbounded, sol.status);
+            try std.testing.expect(try sol.verify(&m, 1e-8));
+        }
+    };
+    try std.testing.checkAllAllocationFailures(g, H.runFtDse, .{});
+    try std.testing.checkAllAllocationFailures(g, H.run704f, .{});
+}

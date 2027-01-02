@@ -41,6 +41,7 @@ const simplex = @import("simplex.zig");
 const cert = @import("certificate.zig");
 const barrier = @import("barrier.zig");
 const crossover = @import("crossover.zig");
+const exact_presolve = @import("exact_presolve.zig");
 const Allocator = std.mem.Allocator;
 
 pub const Clock = barrier.Clock;
@@ -69,6 +70,13 @@ pub const Options = struct {
     lu_max_updates: usize = 64,
     pricing: Pricing = .steepest_edge,
     use_bfrt: bool = true,
+    /// Use sparse Forrest-Tomlin rank-1 LU updates (default true); when false, uses product-form eta updates.
+    use_forrest_tomlin: bool = true,
+    /// Periodic DSE weight refresh interval (in dual pivots; 0 disables periodic refresh).
+    dse_refresh_interval: usize = 256,
+    /// Opt-in certified exact-rational LP presolve + exact primal/dual/Farkas/ray postsolve (default false).
+    exact_presolve: bool = false,
+    exact_presolve_options: exact_presolve.Options = .{},
     /// When true (default), falls back deterministically to cold `simplex.solve`
     /// if severe numerical degeneracy or zero-tolerance Farkas/ray polishing fails,
     /// guaranteeing we never return an uncertified solution.
@@ -86,8 +94,15 @@ pub const Stats = struct {
     phase2_pivots: usize = 0,
     bfrt_flips: usize = 0,
     dse_updates: usize = 0,
+    dse_refreshes: usize = 0,
     bland_fallbacks: usize = 0,
     lu_factorizations: usize = 0,
+    ft_updates: usize = 0,
+    ft_refactors: usize = 0,
+    presolve_applied: bool = false,
+    presolve_eliminated_vars: usize = 0,
+    presolve_eliminated_rows: usize = 0,
+    presolve_fallbacks: usize = 0,
     used_cold_fallback: bool = false,
     certified: usize = 0,
     rejected_source: usize = 0,
@@ -563,12 +578,32 @@ pub fn mergeStats(dst: *Stats, add: Stats) void {
     dst.phase2_pivots +|= add.phase2_pivots;
     dst.bfrt_flips +|= add.bfrt_flips;
     dst.dse_updates +|= add.dse_updates;
+    dst.dse_refreshes +|= add.dse_refreshes;
     dst.bland_fallbacks +|= add.bland_fallbacks;
     dst.lu_factorizations +|= add.lu_factorizations;
+    dst.ft_updates +|= add.ft_updates;
+    dst.ft_refactors +|= add.ft_refactors;
+    dst.presolve_applied = dst.presolve_applied or add.presolve_applied;
+    dst.presolve_eliminated_vars +|= add.presolve_eliminated_vars;
+    dst.presolve_eliminated_rows +|= add.presolve_eliminated_rows;
+    dst.presolve_fallbacks +|= add.presolve_fallbacks;
     dst.used_cold_fallback = dst.used_cold_fallback or add.used_cold_fallback;
     dst.certified +|= add.certified;
     dst.rejected_source +|= add.rejected_source;
     dst.solve_ns +|= add.solve_ns;
+}
+
+fn computeRayPow2Shift(mag: f64, max_abs_z: f64, target: f64) i32 {
+    if (!std.math.isFinite(max_abs_z) or max_abs_z <= 0.0) return 0;
+    const max_safe: i32 = 1022 - std.math.frexp(max_abs_z).exponent;
+    if (max_safe <= 0) return 0;
+    const desired: i32 = if (mag <= 0.0)
+        max_safe
+    else if (mag < target)
+        (std.math.frexp(target).exponent - std.math.frexp(mag).exponent + 1)
+    else
+        0;
+    return @max(@as(i32, 0), @min(@as(i32, 1022), @min(desired, max_safe)));
 }
 
 // ---------------------------------------------------------------------------
@@ -585,11 +620,24 @@ const SparseEta = struct {
     val: []f64,
 };
 
+const FtRowMeta = struct {
+    piv_row: usize,
+    start: usize,
+    len: usize,
+};
+
+const SpikeSlice = struct {
+    start: usize,
+    len: usize,
+};
+
 const SparseFactor = struct {
     g: Allocator,
     m: usize,
     row_perm: []usize,
     col_perm: []usize,
+    inv_row: []usize,
+    inv_col: []usize,
     row_scale: []f64,
     l_ptr: []usize,
     l_idx: []usize,
@@ -599,6 +647,18 @@ const SparseFactor = struct {
     u_val: []f64,
     u_diag: []f64,
     u_diag_inv: []f64,
+    u_order: []usize,
+    u_rank: []usize,
+    row_elim_step: []u32,
+    col_birth: []u32,
+    spike_col: []SpikeSlice,
+    ft_step: u32 = 0,
+    base_nnz: usize = 0,
+    ft_rows: std.ArrayList(FtRowMeta) = .empty,
+    ft_idx_pool: std.ArrayList(usize) = .empty,
+    ft_val_pool: std.ArrayList(f64) = .empty,
+    spike_idx_pool: std.ArrayList(usize) = .empty,
+    spike_val_pool: std.ArrayList(f64) = .empty,
     min_pivot: f64,
     etas: std.ArrayList(SparseEta) = .empty,
     work: []f64,
@@ -610,8 +670,15 @@ const SparseFactor = struct {
             g.free(e.val);
         }
         f.etas.deinit(g);
+        f.ft_rows.deinit(g);
+        f.ft_idx_pool.deinit(g);
+        f.ft_val_pool.deinit(g);
+        f.spike_idx_pool.deinit(g);
+        f.spike_val_pool.deinit(g);
         g.free(f.row_perm);
         g.free(f.col_perm);
+        g.free(f.inv_row);
+        g.free(f.inv_col);
         g.free(f.row_scale);
         g.free(f.l_ptr);
         g.free(f.l_idx);
@@ -621,8 +688,37 @@ const SparseFactor = struct {
         g.free(f.u_val);
         g.free(f.u_diag);
         g.free(f.u_diag_inv);
+        g.free(f.u_order);
+        g.free(f.u_rank);
+        g.free(f.row_elim_step);
+        g.free(f.col_birth);
+        g.free(f.spike_col);
         g.free(f.work);
         f.* = undefined;
+    }
+
+    inline fn updateCount(f: *const SparseFactor) usize {
+        return f.etas.items.len + f.ft_rows.items.len;
+    }
+
+    inline fn ftNnz(f: *const SparseFactor) usize {
+        return f.ft_val_pool.items.len + f.spike_val_pool.items.len;
+    }
+
+    inline fn needsGrowthRefactor(f: *const SparseFactor) bool {
+        return f.ftNnz() > @max(@as(usize, 4096), 4 * f.base_nnz);
+    }
+
+    inline fn colIdx(f: *const SparseFactor, c: usize) []const usize {
+        if (f.col_birth[c] == 0) return f.u_idx[f.u_ptr[c]..f.u_ptr[c + 1]];
+        const s = f.spike_col[c];
+        return f.spike_idx_pool.items[s.start .. s.start + s.len];
+    }
+
+    inline fn colVal(f: *const SparseFactor, c: usize) []const f64 {
+        if (f.col_birth[c] == 0) return f.u_val[f.u_ptr[c]..f.u_ptr[c + 1]];
+        const s = f.spike_col[c];
+        return f.spike_val_pool.items[s.start .. s.start + s.len];
     }
 
     fn factorWithImplicitLogicals(
@@ -680,6 +776,8 @@ const SparseFactor = struct {
                 .m = 0,
                 .row_perm = row_perm,
                 .col_perm = col_perm,
+                .inv_row = &.{},
+                .inv_col = &.{},
                 .row_scale = row_scale,
                 .l_ptr = l_ptr,
                 .l_idx = &.{},
@@ -689,6 +787,11 @@ const SparseFactor = struct {
                 .u_val = &.{},
                 .u_diag = u_diag,
                 .u_diag_inv = u_diag_inv,
+                .u_order = &.{},
+                .u_rank = &.{},
+                .row_elim_step = &.{},
+                .col_birth = &.{},
+                .spike_col = &.{},
                 .min_pivot = 1.0,
                 .work = work,
             };
@@ -1074,9 +1177,11 @@ const SparseFactor = struct {
         }
 
         const inv_row = try g.alloc(usize, m);
-        defer g.free(inv_row);
+        var ir_owned = true;
+        errdefer if (ir_owned) g.free(inv_row);
         const inv_col = try g.alloc(usize, m);
-        defer g.free(inv_col);
+        var ic_owned = true;
+        errdefer if (ic_owned) g.free(inv_col);
         for (0..m) |k| {
             inv_row[row_perm[k]] = k;
             inv_col[col_perm[k]] = k;
@@ -1123,8 +1228,36 @@ const SparseFactor = struct {
             }
         }
 
+        const u_order = try g.alloc(usize, m);
+        var uo_owned = true;
+        errdefer if (uo_owned) g.free(u_order);
+        const u_rank = try g.alloc(usize, m);
+        var ur_owned = true;
+        errdefer if (ur_owned) g.free(u_rank);
+        for (0..m) |k| {
+            u_order[k] = k;
+            u_rank[k] = k;
+        }
+
+        const row_elim_step = try g.alloc(u32, m);
+        var res_owned = true;
+        errdefer if (res_owned) g.free(row_elim_step);
+        @memset(row_elim_step, 0);
+
+        const col_birth = try g.alloc(u32, m);
+        var cb_owned = true;
+        errdefer if (cb_owned) g.free(col_birth);
+        @memset(col_birth, 0);
+
+        const spike_col = try g.alloc(SpikeSlice, m);
+        var sc_owned = true;
+        errdefer if (sc_owned) g.free(spike_col);
+        @memset(spike_col, .{ .start = 0, .len = 0 });
+
         rp_owned = false;
         cp_owned = false;
+        ir_owned = false;
+        ic_owned = false;
         lp_owned = false;
         li_owned = false;
         lv_owned = false;
@@ -1134,6 +1267,11 @@ const SparseFactor = struct {
         ud_owned = false;
         rs_owned = false;
         udi_owned = false;
+        uo_owned = false;
+        ur_owned = false;
+        res_owned = false;
+        cb_owned = false;
+        sc_owned = false;
         work_owned = false;
 
         return .{
@@ -1141,6 +1279,8 @@ const SparseFactor = struct {
             .m = m,
             .row_perm = row_perm,
             .col_perm = col_perm,
+            .inv_row = inv_row,
+            .inv_col = inv_col,
             .row_scale = row_scale,
             .l_ptr = l_ptr,
             .l_idx = l_idx,
@@ -1150,35 +1290,74 @@ const SparseFactor = struct {
             .u_val = u_val,
             .u_diag = u_diag,
             .u_diag_inv = u_diag_inv,
+            .u_order = u_order,
+            .u_rank = u_rank,
+            .row_elim_step = row_elim_step,
+            .col_birth = col_birth,
+            .spike_col = spike_col,
+            .base_nnz = nnz_l + nnz_u,
             .min_pivot = if (std.math.isFinite(min_piv)) min_piv else 1.0,
             .work = work,
         };
     }
 
-    fn ftran(f: *SparseFactor, rhs: []const f64, out: []f64) void {
+    fn ftranSolveFromWork(f: *SparseFactor, min_k: usize, out: []f64, spike_out: ?[]f64) void {
         const m = f.m;
-        if (m == 0) return;
         const w = f.work;
-        for (0..m) |k| {
-            const r = f.row_perm[k];
-            w[k] = rhs[r] / f.row_scale[r];
-        }
-        for (0..m) |j| {
-            const wj = w[j];
-            if (wj == 0.0) continue;
-            for (f.l_ptr[j]..f.l_ptr[j + 1]) |p| {
-                w[f.l_idx[p]] -= f.l_val[p] * wj;
+        if (min_k < m) {
+            for (min_k..m) |j| {
+                const wj = w[j];
+                if (wj == 0.0) continue;
+                for (f.l_ptr[j]..f.l_ptr[j + 1]) |p| {
+                    w[f.l_idx[p]] -= f.l_val[p] * wj;
+                }
             }
         }
-        var j = m;
-        while (j > 0) {
-            j -= 1;
-            const raw = w[j];
-            if (raw == 0.0) continue;
-            const wj = raw / f.u_diag[j];
-            w[j] = wj;
-            for (f.u_ptr[j]..f.u_ptr[j + 1]) |p| {
-                w[f.u_idx[p]] -= f.u_val[p] * wj;
+        if (f.ft_rows.items.len > 0) {
+            const ft_idx = f.ft_idx_pool.items;
+            const ft_val = f.ft_val_pool.items;
+            for (f.ft_rows.items) |fr| {
+                var acc = w[fr.piv_row];
+                const idxs = ft_idx[fr.start .. fr.start + fr.len];
+                const vals = ft_val[fr.start .. fr.start + fr.len];
+                for (idxs, vals) |k, mu| {
+                    const wk = w[k];
+                    if (wk != 0.0) acc -= mu * wk;
+                }
+                w[fr.piv_row] = acc;
+            }
+        }
+        if (spike_out) |sp| @memcpy(sp, w);
+
+        if (f.ft_step == 0) {
+            var j = m;
+            while (j > 0) {
+                j -= 1;
+                const raw = w[j];
+                if (raw == 0.0) continue;
+                const wj = raw / f.u_diag[j];
+                w[j] = wj;
+                for (f.u_ptr[j]..f.u_ptr[j + 1]) |p| {
+                    w[f.u_idx[p]] -= f.u_val[p] * wj;
+                }
+            }
+        } else {
+            var pos = m;
+            while (pos > 0) {
+                pos -= 1;
+                const c = f.u_order[pos];
+                const raw = w[c];
+                if (raw == 0.0) continue;
+                const wc = raw / f.u_diag[c];
+                w[c] = wc;
+                const birth = f.col_birth[c];
+                const idxs = f.colIdx(c);
+                const vals = f.colVal(c);
+                for (idxs, vals) |r, uv| {
+                    if (f.row_elim_step[r] <= birth) {
+                        w[r] -= uv * wc;
+                    }
+                }
             }
         }
         for (0..m) |k| out[f.col_perm[k]] = w[k];
@@ -1193,12 +1372,63 @@ const SparseFactor = struct {
         }
     }
 
+    fn ftran(f: *SparseFactor, rhs: []const f64, out: []f64) void {
+        const m = f.m;
+        if (m == 0) return;
+        const w = f.work;
+        var min_k: usize = m;
+        for (0..m) |k| {
+            const r = f.row_perm[k];
+            const val = rhs[r];
+            if (val != 0.0) {
+                w[k] = val / f.row_scale[r];
+                if (k < min_k) min_k = k;
+            } else {
+                w[k] = 0.0;
+            }
+        }
+        f.ftranSolveFromWork(min_k, out, null);
+    }
+
+    /// Hyper-sparse FTRAN directly from an implicit extended column `[A, logical_sign * I_m]`,
+    /// optionally capturing the Forrest-Tomlin spike `a_bar = M_all P_0 D^-1 a_q` prior to `U^-1`.
+    fn ftranSparseCol(
+        f: *SparseFactor,
+        a_csc: sparse.CscMatrix,
+        col_id: usize,
+        logical_sign: f64,
+        out: []f64,
+        spike_out: ?[]f64,
+    ) void {
+        const m = f.m;
+        if (m == 0) return;
+        const w = f.work;
+        @memset(w, 0.0);
+        var min_k: usize = m;
+        if (col_id < a_csc.cols) {
+            for (a_csc.ptr[col_id]..a_csc.ptr[col_id + 1]) |p| {
+                const v = a_csc.value[p];
+                if (v == 0.0) continue;
+                const r = a_csc.index[p];
+                const k = f.inv_row[r];
+                w[k] = v / f.row_scale[r];
+                if (k < min_k) min_k = k;
+            }
+        } else {
+            const r = col_id - a_csc.cols;
+            const k = f.inv_row[r];
+            w[k] = logical_sign / f.row_scale[r];
+            min_k = k;
+        }
+        f.ftranSolveFromWork(min_k, out, spike_out);
+    }
+
     /// Solves `(D^-1 B) x = e_{row_j}` (equivalently `B x = row_scale[row_j] * e_{row_j}`) on a
-    /// fresh eta-free factor, skipping forward elimination before `perm_pos = inv_row[row_j]`.
+    /// fresh update-free factor, skipping forward elimination before `perm_pos = inv_row[row_j]`.
     fn ftranScaledUnit(f: *SparseFactor, perm_pos: usize, out: []f64) void {
         const m = f.m;
         if (m == 0) return;
-        std.debug.assert(f.etas.items.len == 0);
+        std.debug.assert(f.updateCount() == 0);
         const w = f.work;
         @memset(w, 0.0);
         w[perm_pos] = 1.0;
@@ -1223,36 +1453,33 @@ const SparseFactor = struct {
         for (0..m) |k| out[f.col_perm[k]] = w[k];
     }
 
-    fn btran(f: *SparseFactor, rhs: []const f64, out: []f64) void {
+    fn btranFinishFromUt(f: *SparseFactor, out: []f64) void {
         const m = f.m;
-        if (m == 0) return;
         const w = f.work;
-        @memcpy(w, rhs);
-        var ei = f.etas.items.len;
-        while (ei > 0) {
-            ei -= 1;
-            const e = f.etas.items[ei];
-            var t = w[e.col];
-            for (e.idx, e.val) |row, ev| {
-                t -= ev * w[row];
+        if (f.ft_rows.items.len > 0) {
+            const ft_idx = f.ft_idx_pool.items;
+            const ft_val = f.ft_val_pool.items;
+            var ti = f.ft_rows.items.len;
+            while (ti > 0) {
+                ti -= 1;
+                const fr = f.ft_rows.items[ti];
+                const vp = out[fr.piv_row];
+                if (vp != 0.0) {
+                    const idxs = ft_idx[fr.start .. fr.start + fr.len];
+                    const vals = ft_val[fr.start .. fr.start + fr.len];
+                    for (idxs, vals) |k, mu| {
+                        out[k] -= mu * vp;
+                    }
+                }
             }
-            w[e.col] = t * e.inv_pivot;
-        }
-        for (0..m) |k| out[k] = w[f.col_perm[k]];
-        for (0..m) |j| {
-            var oj = out[j];
-            for (f.u_ptr[j]..f.u_ptr[j + 1]) |p| {
-                const ov = out[f.u_idx[p]];
-                if (ov != 0.0) oj -= f.u_val[p] * ov;
-            }
-            out[j] = if (oj == 0.0) 0.0 else oj / f.u_diag[j];
         }
         var j = m;
         while (j > 0) {
             j -= 1;
             var oj = out[j];
             for (f.l_ptr[j]..f.l_ptr[j + 1]) |p| {
-                oj -= f.l_val[p] * out[f.l_idx[p]];
+                const ov = out[f.l_idx[p]];
+                if (ov != 0.0) oj -= f.l_val[p] * ov;
             }
             out[j] = oj;
         }
@@ -1260,6 +1487,231 @@ const SparseFactor = struct {
         for (0..m) |k| {
             const r = f.row_perm[k];
             out[r] = w[k] / f.row_scale[r];
+        }
+    }
+
+    fn btran(f: *SparseFactor, rhs: []const f64, out: []f64) void {
+        const m = f.m;
+        if (m == 0) return;
+        const w = f.work;
+        if (f.etas.items.len > 0) {
+            @memcpy(w, rhs);
+            var ei = f.etas.items.len;
+            while (ei > 0) {
+                ei -= 1;
+                const e = f.etas.items[ei];
+                var t = w[e.col];
+                for (e.idx, e.val) |row, ev| {
+                    t -= ev * w[row];
+                }
+                w[e.col] = t * e.inv_pivot;
+            }
+            for (0..m) |k| out[k] = w[f.col_perm[k]];
+        } else {
+            for (0..m) |k| out[k] = rhs[f.col_perm[k]];
+        }
+        if (f.ft_step == 0) {
+            for (0..m) |j| {
+                var oj = out[j];
+                for (f.u_ptr[j]..f.u_ptr[j + 1]) |p| {
+                    const ov = out[f.u_idx[p]];
+                    if (ov != 0.0) oj -= f.u_val[p] * ov;
+                }
+                out[j] = if (oj == 0.0) 0.0 else oj / f.u_diag[j];
+            }
+        } else {
+            for (0..m) |pos| {
+                const c = f.u_order[pos];
+                var oc = out[c];
+                const birth = f.col_birth[c];
+                const idxs = f.colIdx(c);
+                const vals = f.colVal(c);
+                for (idxs, vals) |r, uv| {
+                    if (f.row_elim_step[r] <= birth) {
+                        const ov = out[r];
+                        if (ov != 0.0) oc -= uv * ov;
+                    }
+                }
+                out[c] = if (oc == 0.0) 0.0 else oc / f.u_diag[c];
+            }
+        }
+        f.btranFinishFromUt(out);
+    }
+
+    /// Hyper-sparse unit BTRAN `B^T out = e_{basis_pos}`, skipping `U^T` positions before
+    /// `u_rank[inv_col[basis_pos]]` and optionally capturing `ut_out = U^{-T} e_p` for FT updates.
+    fn btranUnit(f: *SparseFactor, basis_pos: usize, out: []f64, ut_out: ?[]f64) void {
+        const m = f.m;
+        if (m == 0) return;
+        if (f.etas.items.len > 0) {
+            @memset(out, 0.0);
+            const w = f.work;
+            @memset(w, 0.0);
+            w[basis_pos] = 1.0;
+            var ei = f.etas.items.len;
+            while (ei > 0) {
+                ei -= 1;
+                const e = f.etas.items[ei];
+                var t = w[e.col];
+                for (e.idx, e.val) |row, ev| {
+                    t -= ev * w[row];
+                }
+                w[e.col] = t * e.inv_pivot;
+            }
+            for (0..m) |k| out[k] = w[f.col_perm[k]];
+            for (0..m) |j| {
+                var oj = out[j];
+                for (f.u_ptr[j]..f.u_ptr[j + 1]) |p| {
+                    const ov = out[f.u_idx[p]];
+                    if (ov != 0.0) oj -= f.u_val[p] * ov;
+                }
+                out[j] = if (oj == 0.0) 0.0 else oj / f.u_diag[j];
+            }
+            if (ut_out) |uo| @memcpy(uo, out);
+            f.btranFinishFromUt(out);
+            return;
+        }
+
+        const p = f.inv_col[basis_pos];
+        const start_pos = f.u_rank[p];
+        @memset(out, 0.0);
+        out[p] = 1.0 / f.u_diag[p];
+        if (f.ft_step == 0) {
+            for (start_pos + 1..m) |j| {
+                var oj: f64 = 0.0;
+                for (f.u_ptr[j]..f.u_ptr[j + 1]) |q| {
+                    const ov = out[f.u_idx[q]];
+                    if (ov != 0.0) oj -= f.u_val[q] * ov;
+                }
+                out[j] = if (oj == 0.0) 0.0 else oj / f.u_diag[j];
+            }
+        } else {
+            for (start_pos + 1..m) |pos| {
+                const c = f.u_order[pos];
+                var oc: f64 = 0.0;
+                const birth = f.col_birth[c];
+                const idxs = f.colIdx(c);
+                const vals = f.colVal(c);
+                for (idxs, vals) |r, uv| {
+                    if (f.row_elim_step[r] <= birth) {
+                        const ov = out[r];
+                        if (ov != 0.0) oc -= uv * ov;
+                    }
+                }
+                out[c] = if (oc == 0.0) 0.0 else oc / f.u_diag[c];
+            }
+        }
+        if (ut_out) |uo| @memcpy(uo, out);
+        f.btranFinishFromUt(out);
+    }
+
+    /// Atomic, OOM-safe Sparse Forrest-Tomlin Rank-1 LU Update:
+    /// Replaces basis column `basis_pos` (U-ID `p = inv_col[basis_pos]`) using precomputed
+    /// `ut_vec = U^{-T} e_p` (from `btranUnit`) and `spike_vec = M_all P_0 D^-1 a_q` (from
+    /// `ftranSparseCol`), appends the sparse row-eta `R_t^{-1}`, lazily eliminates row `p` in
+    /// all prior U columns in O(1) via `row_elim_step[p]`, stores the sparse spike column in
+    /// flat pools, and cyclically shifts `p` to the end of `u_order`.
+    /// Cross-checks the new pivot diagonal against `old_diag * expected_piv` and fails closed
+    /// with `error.Singular` on numerical drift or large multipliers (triggering refactorization).
+    fn applyForrestTomlin(
+        f: *SparseFactor,
+        basis_pos: usize,
+        ut_vec: []const f64,
+        spike_vec: []const f64,
+        expected_piv: f64,
+        piv_tol: f64,
+    ) !void {
+        const m = f.m;
+        if (basis_pos >= m or ut_vec.len != m or spike_vec.len != m) return error.DimensionMismatch;
+        if (f.etas.items.len != 0 or f.ft_step == std.math.maxInt(u32)) return error.Singular;
+
+        const p = f.inv_col[basis_pos];
+        const pos_p = f.u_rank[p];
+        const old_diag = f.u_diag[p];
+        if (!std.math.isFinite(old_diag) or old_diag == 0.0) return error.Singular;
+
+        var mu_nnz: usize = 0;
+        var new_diag = spike_vec[p];
+        if (!std.math.isFinite(new_diag)) return error.Singular;
+        for (pos_p + 1..m) |pos| {
+            const k = f.u_order[pos];
+            const uk = ut_vec[k];
+            if (uk == 0.0) continue;
+            const mu = -old_diag * uk;
+            if (!std.math.isFinite(mu) or @abs(mu) > 1e8) return error.Singular;
+            if (@abs(mu) > 1e-16) {
+                mu_nnz += 1;
+                new_diag -= mu * spike_vec[k];
+            }
+        }
+
+        var spike_nnz: usize = 0;
+        var max_abs_spike: f64 = @abs(spike_vec[p]);
+        for (spike_vec, 0..) |sv, r| {
+            if (!std.math.isFinite(sv)) return error.Singular;
+            max_abs_spike = @max(max_abs_spike, @abs(sv));
+            if (r != p and @abs(sv) > 1e-16) spike_nnz += 1;
+        }
+
+        const expected_diag = old_diag * expected_piv;
+        const inv_new_diag = 1.0 / new_diag;
+        if (!std.math.isFinite(new_diag) or !std.math.isFinite(inv_new_diag) or
+            !std.math.isFinite(expected_diag) or
+            @abs(new_diag) <= piv_tol * (1.0 + max_abs_spike) or
+            @abs(new_diag) < 1e-9 * f.min_pivot or
+            @abs(new_diag - expected_diag) > 1e-4 * (1.0 + @abs(expected_diag)))
+        {
+            return error.Singular;
+        }
+
+        // Reserve ALL pool capacities before mutating a single field (atomic OOM rollback!).
+        try f.ft_rows.ensureUnusedCapacity(f.g, 1);
+        try f.ft_idx_pool.ensureUnusedCapacity(f.g, mu_nnz);
+        try f.ft_val_pool.ensureUnusedCapacity(f.g, mu_nnz);
+        try f.spike_idx_pool.ensureUnusedCapacity(f.g, spike_nnz);
+        try f.spike_val_pool.ensureUnusedCapacity(f.g, spike_nnz);
+
+        f.ft_step += 1;
+        const step = f.ft_step;
+
+        const mu_start = f.ft_idx_pool.items.len;
+        for (pos_p + 1..m) |pos| {
+            const k = f.u_order[pos];
+            const uk = ut_vec[k];
+            if (uk == 0.0) continue;
+            const mu = -old_diag * uk;
+            if (@abs(mu) > 1e-16) {
+                f.ft_idx_pool.appendAssumeCapacity(k);
+                f.ft_val_pool.appendAssumeCapacity(mu);
+            }
+        }
+        f.ft_rows.appendAssumeCapacity(.{
+            .piv_row = p,
+            .start = mu_start,
+            .len = f.ft_idx_pool.items.len - mu_start,
+        });
+
+        const sp_start = f.spike_idx_pool.items.len;
+        for (spike_vec, 0..) |sv, r| {
+            if (r != p and @abs(sv) > 1e-16) {
+                f.spike_idx_pool.appendAssumeCapacity(r);
+                f.spike_val_pool.appendAssumeCapacity(sv);
+            }
+        }
+        f.spike_col[p] = .{ .start = sp_start, .len = f.spike_idx_pool.items.len - sp_start };
+        f.col_birth[p] = step;
+        f.row_elim_step[p] = step;
+        f.u_diag[p] = new_diag;
+        f.u_diag_inv[p] = inv_new_diag;
+
+        if (pos_p + 1 < m) {
+            for (pos_p..m - 1) |pos| {
+                const moved = f.u_order[pos + 1];
+                f.u_order[pos] = moved;
+                f.u_rank[moved] = pos;
+            }
+            f.u_order[m - 1] = p;
+            f.u_rank[p] = m - 1;
         }
     }
 
@@ -1330,7 +1782,7 @@ fn certifyBasisInverse(
     const m = a_csc.rows;
     const n = a_csc.cols;
     if (m == 0) return .{ .rho = 0.0, .inverse_norm_1_ub = 0.0, .dy_scaled_ub = 0.0 };
-    if (basis.len != m or lu.m != m or lu.etas.items.len != 0 or
+    if (basis.len != m or lu.m != m or lu.updateCount() != 0 or
         (logical_sign != 1.0 and logical_sign != -1.0)) return null;
     if (r_after_ub) |rb| {
         if (rb.len != m) return null;
@@ -1834,6 +2286,8 @@ const DualEngine = struct {
     col_buf: []f64,
     d_col: []f64,
     v_dse: []f64,
+    ut_buf: []f64,
+    spike_buf: []f64,
     flip_rhs: []f64,
     flip_dz: []f64,
     alpha_val: []f64,
@@ -1849,6 +2303,8 @@ const DualEngine = struct {
     max_updates: usize,
     primal_tol: f64,
     dual_tol: f64,
+    dse_drift_count: usize = 0,
+    dse_pivots_since_refresh: usize = 0,
     iterations: usize = 0,
     stats: *Stats,
 
@@ -1876,6 +2332,8 @@ const DualEngine = struct {
         g.free(e.col_buf);
         g.free(e.d_col);
         g.free(e.v_dse);
+        g.free(e.ut_buf);
+        g.free(e.spike_buf);
         g.free(e.flip_rhs);
         g.free(e.flip_dz);
         g.free(e.alpha_val);
@@ -1992,6 +2450,12 @@ const DualEngine = struct {
         const v_dse = try g.alloc(f64, m);
         var vd_owned = true;
         errdefer if (vd_owned) g.free(v_dse);
+        const ut_buf = try g.alloc(f64, m);
+        var ut_owned = true;
+        errdefer if (ut_owned) g.free(ut_buf);
+        const spike_buf = try g.alloc(f64, m);
+        var sp_owned = true;
+        errdefer if (sp_owned) g.free(spike_buf);
         const flip_rhs = try g.alloc(f64, m);
         var fr_owned = true;
         errdefer if (fr_owned) g.free(flip_rhs);
@@ -2118,6 +2582,8 @@ const DualEngine = struct {
         col_owned = false;
         dc_owned = false;
         vd_owned = false;
+        ut_owned = false;
+        sp_owned = false;
         fr_owned = false;
         fz_owned = false;
         av_owned = false;
@@ -2151,6 +2617,8 @@ const DualEngine = struct {
             .col_buf = col_buf,
             .d_col = d_col,
             .v_dse = v_dse,
+            .ut_buf = ut_buf,
+            .spike_buf = spike_buf,
             .flip_rhs = flip_rhs,
             .flip_dz = flip_dz,
             .alpha_val = alpha_val,
@@ -2261,16 +2729,46 @@ const DualEngine = struct {
         e.recomputeDual();
     }
 
+    fn isAllLogicalBasis(e: *const DualEngine) bool {
+        for (e.basis) |col| {
+            if (col < e.n) return false;
+        }
+        return true;
+    }
+
     fn initDseWeights(e: *DualEngine) void {
-        if (e.m <= 64) {
-            @memset(e.rhs_buf, 0.0);
+        e.dse_drift_count = 0;
+        e.dse_pivots_since_refresh = 0;
+        if (e.isAllLogicalBasis()) {
+            @memset(e.beta, 1.0);
+            return;
+        }
+        if (e.m <= 128) {
             for (0..e.m) |p| {
-                e.rhs_buf[p] = 1.0;
-                e.lu.btran(e.rhs_buf, e.rho_buf);
-                e.rhs_buf[p] = 0.0;
+                e.lu.btranUnit(p, e.rho_buf, null);
                 var n2: f64 = 0.0;
                 for (e.rho_buf) |v| n2 += v * v;
-                e.beta[p] = @max(1e-4, n2);
+                e.beta[p] = if (std.math.isFinite(n2)) @max(1e-4, n2) else 1.0;
+            }
+        } else {
+            @memset(e.beta, 1.0);
+        }
+    }
+
+    fn refreshDseWeights(e: *DualEngine) void {
+        e.dse_drift_count = 0;
+        e.dse_pivots_since_refresh = 0;
+        e.stats.dse_refreshes += 1;
+        if (e.isAllLogicalBasis()) {
+            @memset(e.beta, 1.0);
+            return;
+        }
+        if (e.m <= 256) {
+            for (0..e.m) |p| {
+                e.lu.btranUnit(p, e.rho_buf, null);
+                var n2: f64 = 0.0;
+                for (e.rho_buf) |v| n2 += v * v;
+                e.beta[p] = if (std.math.isFinite(n2)) @max(1e-4, n2) else 1.0;
             }
         } else {
             @memset(e.beta, 1.0);
@@ -2418,7 +2916,8 @@ const DualEngine = struct {
             }
 
             if (leave_p == none) {
-                if (e.lu.etas.items.len > 0) {
+                if (e.lu.updateCount() > 0) {
+                    if (opts.use_forrest_tomlin) e.stats.ft_refactors += 1;
                     try e.refactorize();
                     var any_viol = false;
                     for (0..e.m) |p| {
@@ -2436,17 +2935,23 @@ const DualEngine = struct {
                 return .optimal;
             }
 
-            @memset(e.rhs_buf, 0.0);
-            e.rhs_buf[leave_p] = 1.0;
-            e.lu.btran(e.rhs_buf, e.rho_buf);
+            e.lu.btranUnit(leave_p, e.rho_buf, if (opts.use_forrest_tomlin) e.ut_buf else null);
             var beta_p_exact: f64 = 0.0;
             for (e.rho_buf) |v| beta_p_exact += v * v;
             if (!std.math.isFinite(beta_p_exact) or beta_p_exact <= 0.0) {
-                if (e.lu.etas.items.len > 0) {
+                if (e.lu.updateCount() > 0) {
+                    if (opts.use_forrest_tomlin) e.stats.ft_refactors += 1;
                     try e.refactorize();
                     continue;
                 }
                 return error.Singular;
+            }
+            if (opts.pricing == .steepest_edge) {
+                const tracked = e.beta[leave_p];
+                if (tracked < 0.25 * beta_p_exact or tracked > 4.0 * beta_p_exact) {
+                    e.dse_drift_count += 1;
+                }
+                e.beta[leave_p] = @max(1e-4, beta_p_exact);
             }
 
             try e.computeSparseAlpha();
@@ -2510,7 +3015,8 @@ const DualEngine = struct {
             }
 
             if (e.cands.items.len == 0) {
-                if (e.lu.etas.items.len > 0) {
+                if (e.lu.updateCount() > 0) {
+                    if (opts.use_forrest_tomlin) e.stats.ft_refactors += 1;
                     try e.refactorize();
                     continue;
                 }
@@ -2573,13 +3079,13 @@ const DualEngine = struct {
             const j_enter = enter_cand.col;
             const alpha_enter = e.alpha_val[j_enter];
 
-            e.fillColumn(j_enter, e.col_buf);
-            e.lu.ftran(e.col_buf, e.d_col);
+            e.lu.ftranSparseCol(e.a_csc, j_enter, -1.0, e.d_col, if (opts.use_forrest_tomlin) e.spike_buf else null);
             const piv = e.d_col[leave_p];
             if (!std.math.isFinite(piv) or @abs(piv) <= 1e-11 or
                 @abs(piv - alpha_enter) > 1e-4 * (1.0 + @abs(alpha_enter)))
             {
-                if (e.lu.etas.items.len > 0) {
+                if (e.lu.updateCount() > 0) {
+                    if (opts.use_forrest_tomlin) e.stats.ft_refactors += 1;
                     try e.refactorize();
                     continue;
                 }
@@ -2610,16 +3116,34 @@ const DualEngine = struct {
                 e.lu.ftran(e.rho_buf, e.v_dse);
             }
 
-            e.lu.appendEta(leave_p, e.d_col, 1e-12) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.Singular, error.DimensionMismatch => {
-                    if (e.lu.etas.items.len > 0) {
-                        try e.refactorize();
-                        continue;
-                    }
-                    return error.Singular;
-                },
-            };
+            var ft_need_immediate_refactor = false;
+            if (opts.use_forrest_tomlin) {
+                e.lu.applyForrestTomlin(leave_p, e.ut_buf, e.spike_buf, piv, 1e-12) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.Singular, error.DimensionMismatch => {
+                        if (e.lu.updateCount() > 0) {
+                            e.stats.ft_refactors += 1;
+                            try e.refactorize();
+                            continue;
+                        }
+                        // Fresh basis FT update hit large multiplier/growth: complete the pivot
+                        // cleanly and refactorize immediately after updating basis[]!
+                        ft_need_immediate_refactor = true;
+                    },
+                };
+                if (!ft_need_immediate_refactor) e.stats.ft_updates += 1;
+            } else {
+                e.lu.appendEta(leave_p, e.d_col, 1e-12) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.Singular, error.DimensionMismatch => {
+                        if (e.lu.updateCount() > 0) {
+                            try e.refactorize();
+                            continue;
+                        }
+                        return error.Singular;
+                    },
+                };
+            }
 
             if (k_stop > 0) {
                 for (e.cands.items[0..k_stop]) |fc| {
@@ -2687,16 +3211,27 @@ const DualEngine = struct {
                 const inv_piv = 1.0 / piv;
                 const inv_piv2 = inv_piv * inv_piv;
                 const new_beta_p = @max(1e-4, beta_p_exact * inv_piv2);
+                var cancel_hit = false;
                 for (0..e.m) |i| {
                     if (i == leave_p) continue;
                     const di = e.d_col[i];
                     if (di == 0.0) continue;
                     const ratio_i = di * inv_piv;
                     const updated = e.beta[i] - 2.0 * ratio_i * e.v_dse[i] + ratio_i * ratio_i * beta_p_exact;
-                    e.beta[i] = if (std.math.isFinite(updated)) @max(1e-4, updated) else 1.0;
+                    if (!std.math.isFinite(updated)) {
+                        e.beta[i] = 1.0;
+                        cancel_hit = true;
+                    } else if (updated < 1e-4) {
+                        if (updated < -1e-2 * (1.0 + e.beta[i])) cancel_hit = true;
+                        e.beta[i] = 1e-4;
+                    } else {
+                        e.beta[i] = updated;
+                    }
                 }
                 e.beta[leave_p] = if (std.math.isFinite(new_beta_p)) new_beta_p else 1.0;
                 e.stats.dse_updates += 1;
+                e.dse_pivots_since_refresh += 1;
+                if (cancel_hit) e.dse_drift_count += 1;
             }
 
             if (@abs(theta_signed) <= 1e-12 and k_stop == 0) {
@@ -2713,8 +3248,17 @@ const DualEngine = struct {
                 e.stats.phase2_pivots += 1;
             }
 
-            if (e.lu.etas.items.len >= e.max_updates) {
+            if (ft_need_immediate_refactor or
+                e.lu.updateCount() >= e.max_updates or
+                (opts.use_forrest_tomlin and e.lu.needsGrowthRefactor()))
+            {
+                if (opts.use_forrest_tomlin) e.stats.ft_refactors += 1;
                 try e.refactorize();
+            }
+            if (do_dse and (e.dse_drift_count >= 16 or
+                (opts.dse_refresh_interval > 0 and e.dse_pivots_since_refresh >= opts.dse_refresh_interval)))
+            {
+                e.refreshDseWeights();
             }
         }
         return .iteration_limit;
@@ -2731,6 +3275,51 @@ const DualEngine = struct {
         e.recomputeDual();
         const viol0 = e.alignBoxedAndCountDualViolations();
         if (viol0 == 0) return .optimal;
+
+        // Exact 1-sparse coordinate recession direction fast-check: avoids mixing unrelated
+        // nonbasic directions with non-dyadic basis solves when a single exact coordinate ray exists.
+        // `solveInternal` still runs zero-cost primal feasibility & unchanged `cert.unbounded`.
+        const ray_target = @max(1.0, 2.0 * opts.tolerance);
+        for (0..e.n) |j| {
+            const cj = e.orig_cost[j];
+            if (cj < 0.0 and !std.math.isFinite(e.orig_hi[j])) {
+                var ok_pos = true;
+                for (e.a_csc.ptr[j]..e.a_csc.ptr[j + 1]) |k| {
+                    const row = e.a_csc.index[k];
+                    const a = e.a_csc.value[k];
+                    if ((a > 0.0 and std.math.isFinite(e.orig_hi[e.n + row])) or
+                        (a < 0.0 and std.math.isFinite(e.orig_lo[e.n + row])))
+                    {
+                        ok_pos = false;
+                        break;
+                    }
+                }
+                if (ok_pos) {
+                    @memset(ray_out, 0.0);
+                    const shift = computeRayPow2Shift(-cj, 1.0, ray_target);
+                    ray_out[j] = std.math.ldexp(@as(f64, 1.0), shift);
+                    return .unbounded;
+                }
+            } else if (cj > 0.0 and !std.math.isFinite(e.orig_lo[j])) {
+                var ok_neg = true;
+                for (e.a_csc.ptr[j]..e.a_csc.ptr[j + 1]) |k| {
+                    const row = e.a_csc.index[k];
+                    const a = e.a_csc.value[k];
+                    if ((a < 0.0 and std.math.isFinite(e.orig_hi[e.n + row])) or
+                        (a > 0.0 and std.math.isFinite(e.orig_lo[e.n + row])))
+                    {
+                        ok_neg = false;
+                        break;
+                    }
+                }
+                if (ok_neg) {
+                    @memset(ray_out, 0.0);
+                    const shift = computeRayPow2Shift(cj, 1.0, ray_target);
+                    ray_out[j] = -std.math.ldexp(@as(f64, 1.0), shift);
+                    return .unbounded;
+                }
+            }
+        }
 
         for (0..e.total) |j| {
             const fl = std.math.isFinite(e.orig_lo[j]);
@@ -2796,14 +3385,19 @@ const DualEngine = struct {
         if (ray_obj.valid and ray_obj.negative and !ray_obj.zero()) {
             // Strict descent is homogeneous: scale tiny rays by an exact power of two
             // rather than discard a real recession direction with an absolute tolerance.
+            // Guard `e.z[j] != 0.0` before `std.math.ldexp` (Zig 0.16.0's `ldexp(0.0, shift >= 54)`
+            // produces `2^(shift-1077)` instead of `0.0`!).
             // The untouched cert.unbounded still authenticates every sign and row later.
             const mag = @abs(ray_obj.value() orelse return error.Singular);
-            const shift: i32 = if (mag > 0.0 and mag < 1.0)
-                @min(1020, 1 - std.math.frexp(mag).exponent)
-            else
-                0;
+            var max_abs_z: f64 = 0.0;
             for (0..e.n) |j| {
-                const rv = std.math.ldexp(e.z[j], shift);
+                const az = @abs(e.z[j]);
+                if (!std.math.isFinite(az)) return error.Singular;
+                max_abs_z = @max(max_abs_z, az);
+            }
+            const shift = computeRayPow2Shift(mag, max_abs_z, @max(1.0, 2.0 * opts.tolerance));
+            for (0..e.n) |j| {
+                const rv = if (e.z[j] != 0.0) std.math.ldexp(e.z[j], shift) else 0.0;
                 if (!std.math.isFinite(rv)) return error.Singular;
                 ray_out[j] = canonZero(rv);
             }
@@ -2845,14 +3439,43 @@ const DualEngine = struct {
         @memcpy(e.lo, e.orig_lo);
         @memcpy(e.hi, e.orig_hi);
         @memset(e.cost, 0.0);
-        for (0..e.total) |j| {
-            if (e.col_status[j] == .basic) continue;
-            e.col_status[j] = adjustNonbasicStatus(e.col_status[j], e.lo[j], e.hi[j]);
+        // Reset to the clean all-logical basis with each structural variable at its smallest-magnitude
+        // bound so feasible models start at an exact dyadic corner whenever possible (cert.unbounded
+        // requires zero-tolerance primal(p, x, 0)!).
+        @memset(e.col_pos, none);
+        for (0..e.n) |j| {
+            const fl = std.math.isFinite(e.lo[j]);
+            const fu = std.math.isFinite(e.hi[j]);
+            if (fl and fu) {
+                if (e.lo[j] == e.hi[j]) {
+                    e.col_status[j] = .fixed;
+                } else {
+                    e.col_status[j] = if (@abs(e.lo[j]) <= @abs(e.hi[j])) .at_lower else .at_upper;
+                }
+            } else if (fl) {
+                e.col_status[j] = .at_lower;
+            } else if (fu) {
+                e.col_status[j] = .at_upper;
+            } else {
+                e.col_status[j] = .free_zero;
+            }
         }
-        e.recomputeDual();
-        e.recomputePrimal();
+        for (0..e.m) |i| {
+            const col = e.n + i;
+            e.basis[i] = col;
+            e.col_status[col] = .basic;
+            e.col_pos[col] = i;
+        }
+        try e.refactorize();
         e.initDseWeights();
-        return e.runDualLoop(opts, start, guard, false);
+        const saved_primal_tol = e.primal_tol;
+        e.primal_tol = 0.0;
+        const st = e.runDualLoop(opts, start, guard, false) catch |err| {
+            e.primal_tol = saved_primal_tol;
+            return err;
+        };
+        e.primal_tol = saved_primal_tol;
+        return st;
     }
 };
 
@@ -4294,6 +4917,643 @@ fn extractBasisFromSimplex(
 }
 
 // ---------------------------------------------------------------------------
+// Opt-In Certified Exact-Rational LP Presolve + Postsolve Bridge
+// ---------------------------------------------------------------------------
+
+fn toPresolveStatus(st: VarStatus) exact_presolve.VarStatus {
+    return switch (st) {
+        .basic => .basic,
+        .at_lower => .at_lower,
+        .at_upper => .at_upper,
+        .fixed => .fixed,
+        .free_zero => .free_zero,
+    };
+}
+
+fn fromPresolveStatus(st: exact_presolve.VarStatus) VarStatus {
+    return switch (st) {
+        .basic => .basic,
+        .at_lower => .at_lower,
+        .at_upper => .at_upper,
+        .fixed => .fixed,
+        .free_zero => .free_zero,
+    };
+}
+
+fn trySolveWithExactPresolve(
+    g: Allocator,
+    src_snap: *model.Model,
+    src_snap_owned: *bool,
+    opts: Options,
+    start: i128,
+    guard: *ClockGuard,
+    stats: *Stats,
+) error{ OutOfMemory, SourceMutated, NonFinite, NotLinear, InvalidModel, InvalidCertificate, InvalidTerm, UnrepresentableCoefficient, NumericOverflow, DimensionMismatch, InvalidBasis, DimensionOverflow, InvalidMatrix, Singular }!?Solution {
+    if (!guard.check()) return error.SourceMutated;
+
+    var pre_opts = opts.exact_presolve_options;
+    pre_opts.relax_integrality = true;
+    var pre_stats = exact_presolve.Stats{};
+    var pre = exact_presolve.presolve(g, src_snap, pre_opts, &pre_stats) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.SourceMutated => return error.SourceMutated,
+        else => {
+            stats.presolve_fallbacks += 1;
+            return null;
+        },
+    };
+    defer pre.deinit();
+
+    if (!guard.check()) return error.SourceMutated;
+    if (pre.status == .unchanged) return null;
+
+    stats.presolve_applied = true;
+    stats.presolve_eliminated_vars +|= pre_stats.eliminated_vars;
+    stats.presolve_eliminated_rows +|= pre_stats.eliminated_rows;
+
+    const verify_tol = 100.0 * opts.tolerance;
+
+    var can = try src_snap.canonical();
+    var can_owned = true;
+    defer if (can_owned) can.deinit();
+
+    if (pre.status == .infeasible) {
+        const can_x = try g.alloc(f64, can.n);
+        defer g.free(can_x);
+        @memset(can_x, 0.0);
+        const can_y = try g.alloc(f64, can.m);
+        defer g.free(can_y);
+        @memset(can_y, 0.0);
+        const can_f = try g.alloc(f64, can.m);
+        defer g.free(can_f);
+
+        var ok = false;
+        if (pre.infeas_farkas) |f_orig| {
+            ok = exact_presolve.buildCanonicalFarkasFromSigned(src_snap, &can, f_orig, can_f, opts.tolerance);
+        } else {
+            ok = buildDirectContradictoryFarkas(src_snap, &can, can_f, opts.tolerance);
+        }
+        if (ok) {
+            if (try assembleVerifiedLpSolution(
+                g,
+                src_snap,
+                src_snap_owned,
+                &can,
+                &can_owned,
+                .infeasible,
+                can_x,
+                can_y,
+                can_f,
+                &.{},
+                null,
+                0,
+                opts.tolerance,
+            )) |lp_val| {
+                stats.certified += 1;
+                const src_obj = sourceObjective(lp_val.source.objective_sense, lp_val.objective);
+                return .{
+                    .allocator = g,
+                    .status = .infeasible,
+                    .lp = lp_val,
+                    .basis_certificate = null,
+                    .bounded_basis = null,
+                    .objective = lp_val.objective,
+                    .source_objective = src_obj,
+                    .stats = stats.*,
+                };
+            }
+        }
+        stats.presolve_fallbacks += 1;
+        return null;
+    }
+
+    // Fast-path optimal solve on the reduced LP without redundant intermediate canonical/Banach
+    // certification on `pre.reduced`: EVERY returned status is independently postsolved and
+    // certified on the ORIGINAL unpresolved `src_snap` via unchanged `certifyBasisInverse` +
+    // unchanged `src/certificate.zig`! Falls back to full `solveLp` for trivial/non-optimal
+    // reduced models (m_red == 0, infeasible, unbounded) or unpresolved `src_snap` if verification fails.
+    const m_red_cnt = pre.reduced.constraints.items.len;
+    const n_red_cnt = pre.reduced.variables.items.len;
+    var tried_fast_opt = false;
+    var fast_opt_iters: usize = 0;
+
+    if (m_red_cnt > 0 and n_red_cnt > 0) {
+        var red_has_direct = false;
+        for (pre.reduced.variables.items) |v| {
+            if (std.math.isFinite(v.lower) and std.math.isFinite(v.upper) and v.lower > v.upper) {
+                red_has_direct = true;
+                break;
+            }
+        }
+        if (!red_has_direct) {
+            for (pre.reduced.constraints.items) |c| {
+                if (std.math.isFinite(c.lower) and std.math.isFinite(c.upper) and c.lower > c.upper) {
+                    red_has_direct = true;
+                    break;
+                }
+            }
+        }
+        if (!red_has_direct) {
+            var red_opts = opts;
+            red_opts.exact_presolve = false;
+            var red_stats = Stats{};
+            var eng_opt: ?DualEngine = DualEngine.init(g, &pre.reduced, null, red_opts, &red_stats) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => null,
+            };
+            if (eng_opt) |*eng| {
+                defer eng.deinit();
+                const start_red: i128 = start;
+                const d_res: ?Status = blk_r: {
+                    eng.recomputeDual();
+                    const p1_viol = eng.alignBoxedAndCountDualViolations();
+                    if (p1_viol > 0) {
+                        const ray_tmp = try g.alloc(f64, n_red_cnt);
+                        defer g.free(ray_tmp);
+                        const p1 = eng.runDualPhase1(red_opts, start_red, guard, ray_tmp) catch |err| switch (err) {
+                            error.OutOfMemory => return error.OutOfMemory,
+                            error.SourceMutated => return error.SourceMutated,
+                            else => break :blk_r null,
+                        };
+                        if (p1 != .optimal) break :blk_r null;
+                    }
+                    eng.recomputePrimal();
+                    eng.initDseWeights();
+                    const p2 = eng.runDualLoop(red_opts, start_red, guard, false) catch |err| switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        error.SourceMutated => return error.SourceMutated,
+                        else => break :blk_r null,
+                    };
+                    break :blk_r p2;
+                };
+                if (!guard.check()) return error.SourceMutated;
+                if (d_res == .optimal) {
+                    tried_fast_opt = true;
+                    fast_opt_iters = red_stats.phase1_pivots + red_stats.phase2_pivots;
+                    stats.phase1_pivots +|= red_stats.phase1_pivots;
+                    stats.phase2_pivots +|= red_stats.phase2_pivots;
+                    stats.bfrt_flips +|= red_stats.bfrt_flips;
+                    stats.dse_updates +|= red_stats.dse_updates;
+                    stats.dse_refreshes +|= red_stats.dse_refreshes;
+                    stats.bland_fallbacks +|= red_stats.bland_fallbacks;
+                    stats.lu_factorizations +|= red_stats.lu_factorizations;
+                    stats.ft_updates +|= red_stats.ft_updates;
+                    stats.ft_refactors +|= red_stats.ft_refactors;
+
+                    const red_cs = try g.alloc(exact_presolve.VarStatus, eng.col_status.len);
+                    defer g.free(red_cs);
+                    for (red_cs, eng.col_status) |*dst, st| dst.* = toPresolveStatus(st);
+
+                    const post_opt = pre.postsolveOptimal(g, eng.z[0..n_red_cnt], eng.pi, red_cs) catch |err| switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        else => null,
+                    };
+                    if (post_opt) |post_val| {
+                        var post = post_val;
+                        defer post.deinit();
+                        if (post.basis) |orig_basis| {
+                            if (post.col_status) |post_cs| {
+                                const orig_cs = try g.alloc(VarStatus, post_cs.len);
+                                defer g.free(orig_cs);
+                                for (orig_cs, post_cs) |*dst, st| dst.* = fromPresolveStatus(st);
+
+                                const can_x = try g.alloc(f64, can.n);
+                                defer g.free(can_x);
+                                @memset(can_x, 0.0);
+                                const can_y = try g.alloc(f64, can.m);
+                                defer g.free(can_y);
+                                @memset(can_y, 0.0);
+
+                                for (src_snap.variables.items, 0..) |v, j| {
+                                    const st = orig_cs[j];
+                                    if (std.math.isFinite(v.lower)) {
+                                        if (st == .at_lower or st == .fixed) {
+                                            can_x[can.first[j]] = 0.0;
+                                        } else if (st == .at_upper and std.math.isFinite(v.upper)) {
+                                            can_x[can.first[j]] = v.upper - v.lower;
+                                        } else {
+                                            const diff = post.x[j] - v.lower;
+                                            can_x[can.first[j]] = if (std.math.isFinite(diff) and diff > 0.0) diff else 0.0;
+                                        }
+                                    } else if (std.math.isFinite(v.upper)) {
+                                        if (st == .at_upper) {
+                                            can_x[can.first[j]] = 0.0;
+                                        } else {
+                                            const diff = v.upper - post.x[j];
+                                            can_x[can.first[j]] = if (std.math.isFinite(diff) and diff > 0.0) diff else 0.0;
+                                        }
+                                    } else {
+                                        const k_neg = can.second[j].?;
+                                        if (st == .free_zero) {
+                                            can_x[can.first[j]] = 0.0;
+                                            can_x[k_neg] = 0.0;
+                                        } else if (post.x[j] >= 0.0) {
+                                            can_x[can.first[j]] = post.x[j];
+                                            can_x[k_neg] = 0.0;
+                                        } else {
+                                            can_x[can.first[j]] = 0.0;
+                                            can_x[k_neg] = -post.x[j];
+                                        }
+                                    }
+                                }
+                                for (0..can.m) |ci| {
+                                    const rs = can.row_source[ci];
+                                    if (rs >= 0) {
+                                        const ri: usize = @intCast(rs);
+                                        if (can.row_sign[ci] > 0.0) {
+                                            can_y[ci] = if (post.y[ri] < 0.0) post.y[ri] else 0.0;
+                                        } else {
+                                            can_y[ci] = if (post.y[ri] > 0.0) -post.y[ri] else 0.0;
+                                        }
+                                    } else if (can.row_variable[ci]) |vj| {
+                                        const box_dual_active = orig_cs[vj] == .at_upper or orig_cs[vj] == .fixed;
+                                        can_y[ci] = if (box_dual_active and post.rc[vj] < 0.0) post.rc[vj] else 0.0;
+                                    }
+                                }
+
+                                if (try canonicalBasisFromBounded(g, src_snap, &can, orig_cs, post.x, post.y, post.rc)) |can_basis| {
+                                    defer g.free(can_basis);
+                                    if (try tryAssembleOptimal(
+                                        g,
+                                        src_snap,
+                                        src_snap_owned,
+                                        &can,
+                                        &can_owned,
+                                        can_x,
+                                        can_y,
+                                        can_basis,
+                                        orig_basis,
+                                        orig_cs,
+                                        fast_opt_iters,
+                                        verify_tol,
+                                    )) |triple| {
+                                        stats.certified += 1;
+                                        const src_obj = sourceObjective(triple.lp.source.objective_sense, triple.lp.objective);
+                                        return .{
+                                            .allocator = g,
+                                            .status = .optimal,
+                                            .lp = triple.lp,
+                                            .basis_certificate = triple.bc,
+                                            .bounded_basis = triple.bb,
+                                            .objective = triple.lp.objective,
+                                            .source_objective = src_obj,
+                                            .stats = stats.*,
+                                        };
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    stats.presolve_fallbacks += 1;
+                    return null;
+                }
+            }
+        }
+    }
+
+    if (tried_fast_opt) {
+        stats.presolve_fallbacks += 1;
+        return null;
+    }
+
+    // Fallback for m_red == 0, infeasible, unbounded, or phase-I reduced LPs: solve via full solveLp
+    // with exact_presolve disabled, then postsolve & certify on the ORIGINAL model `src_snap`.
+    var red_opts = opts;
+    red_opts.exact_presolve = false;
+    var red_stats = Stats{};
+    var red_sol = solveLp(g, &pre.reduced, red_opts, &red_stats) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.SourceMutated => return error.SourceMutated,
+        else => {
+            stats.presolve_fallbacks += 1;
+            return null;
+        },
+    };
+    defer red_sol.deinit();
+
+    if (!guard.check()) return error.SourceMutated;
+
+    stats.phase1_pivots +|= red_stats.phase1_pivots;
+    stats.phase2_pivots +|= red_stats.phase2_pivots;
+    stats.bfrt_flips +|= red_stats.bfrt_flips;
+    stats.dse_updates +|= red_stats.dse_updates;
+    stats.dse_refreshes +|= red_stats.dse_refreshes;
+    stats.bland_fallbacks +|= red_stats.bland_fallbacks;
+    stats.lu_factorizations +|= red_stats.lu_factorizations;
+    stats.ft_updates +|= red_stats.ft_updates;
+    stats.ft_refactors +|= red_stats.ft_refactors;
+    stats.used_cold_fallback = stats.used_cold_fallback or red_stats.used_cold_fallback;
+
+    switch (red_sol.status) {
+        .optimal => {
+            const red_bb = if (red_sol.bounded_basis) |*b| b else {
+                stats.presolve_fallbacks += 1;
+                return null;
+            };
+            const red_cs = try g.alloc(exact_presolve.VarStatus, red_bb.col_status.len);
+            defer g.free(red_cs);
+            for (red_cs, red_bb.col_status) |*dst, st| dst.* = toPresolveStatus(st);
+
+            var post = pre.postsolveOptimal(g, red_sol.lp.x, red_sol.lp.y, red_cs) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => {
+                    stats.presolve_fallbacks += 1;
+                    return null;
+                },
+            };
+            defer post.deinit();
+
+            const orig_basis = post.basis orelse {
+                stats.presolve_fallbacks += 1;
+                return null;
+            };
+            const post_cs = post.col_status orelse {
+                stats.presolve_fallbacks += 1;
+                return null;
+            };
+            const orig_cs = try g.alloc(VarStatus, post_cs.len);
+            defer g.free(orig_cs);
+            for (orig_cs, post_cs) |*dst, st| dst.* = fromPresolveStatus(st);
+
+            const can_x = try g.alloc(f64, can.n);
+            defer g.free(can_x);
+            @memset(can_x, 0.0);
+            const can_y = try g.alloc(f64, can.m);
+            defer g.free(can_y);
+            @memset(can_y, 0.0);
+
+            for (src_snap.variables.items, 0..) |v, j| {
+                const st = orig_cs[j];
+                if (std.math.isFinite(v.lower)) {
+                    if (st == .at_lower or st == .fixed) {
+                        can_x[can.first[j]] = 0.0;
+                    } else if (st == .at_upper and std.math.isFinite(v.upper)) {
+                        can_x[can.first[j]] = v.upper - v.lower;
+                    } else {
+                        const diff = post.x[j] - v.lower;
+                        can_x[can.first[j]] = if (std.math.isFinite(diff) and diff > 0.0) diff else 0.0;
+                    }
+                } else if (std.math.isFinite(v.upper)) {
+                    if (st == .at_upper) {
+                        can_x[can.first[j]] = 0.0;
+                    } else {
+                        const diff = v.upper - post.x[j];
+                        can_x[can.first[j]] = if (std.math.isFinite(diff) and diff > 0.0) diff else 0.0;
+                    }
+                } else {
+                    const k_neg = can.second[j].?;
+                    if (st == .free_zero) {
+                        can_x[can.first[j]] = 0.0;
+                        can_x[k_neg] = 0.0;
+                    } else if (post.x[j] >= 0.0) {
+                        can_x[can.first[j]] = post.x[j];
+                        can_x[k_neg] = 0.0;
+                    } else {
+                        can_x[can.first[j]] = 0.0;
+                        can_x[k_neg] = -post.x[j];
+                    }
+                }
+            }
+            for (0..can.m) |ci| {
+                const rs = can.row_source[ci];
+                if (rs >= 0) {
+                    const ri: usize = @intCast(rs);
+                    if (can.row_sign[ci] > 0.0) {
+                        can_y[ci] = if (post.y[ri] < 0.0) post.y[ri] else 0.0;
+                    } else {
+                        can_y[ci] = if (post.y[ri] > 0.0) -post.y[ri] else 0.0;
+                    }
+                } else if (can.row_variable[ci]) |vj| {
+                    const box_dual_active = orig_cs[vj] == .at_upper or orig_cs[vj] == .fixed;
+                    can_y[ci] = if (box_dual_active and post.rc[vj] < 0.0) post.rc[vj] else 0.0;
+                }
+            }
+
+            if (try canonicalBasisFromBounded(g, src_snap, &can, orig_cs, post.x, post.y, post.rc)) |can_basis| {
+                defer g.free(can_basis);
+                if (try tryAssembleOptimal(
+                    g,
+                    src_snap,
+                    src_snap_owned,
+                    &can,
+                    &can_owned,
+                    can_x,
+                    can_y,
+                    can_basis,
+                    orig_basis,
+                    orig_cs,
+                    red_sol.lp.proof.iterations,
+                    verify_tol,
+                )) |triple| {
+                    stats.certified += 1;
+                    const src_obj = sourceObjective(triple.lp.source.objective_sense, triple.lp.objective);
+                    return .{
+                        .allocator = g,
+                        .status = .optimal,
+                        .lp = triple.lp,
+                        .basis_certificate = triple.bc,
+                        .bounded_basis = triple.bb,
+                        .objective = triple.lp.objective,
+                        .source_objective = src_obj,
+                        .stats = stats.*,
+                    };
+                }
+            }
+        },
+        .infeasible => {
+            const red_can = &red_sol.lp.canonical;
+            const m_red = pre.reduced.constraints.items.len;
+            const f_sums = try g.alloc(cert.Sum, m_red);
+            defer g.free(f_sums);
+            @memset(f_sums, .{});
+            for (0..red_can.m) |ci| {
+                const rs = red_can.row_source[ci];
+                if (rs >= 0) {
+                    const ri: usize = @intCast(rs);
+                    const fv = red_sol.lp.proof.farkas[ci];
+                    if (fv != 0.0) f_sums[ri].add(red_can.row_sign[ci], fv);
+                }
+            }
+            const f_red = try g.alloc(f64, m_red);
+            defer g.free(f_red);
+            var f_red_ok = true;
+            for (f_red, f_sums) |*dst, s| {
+                const v = s.value() orelse {
+                    f_red_ok = false;
+                    break;
+                };
+                dst.* = canonZero(v);
+            }
+            if (f_red_ok) {
+                const f_orig_opt = pre.postsolveInfeasible(g, f_red) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => null,
+                };
+                if (f_orig_opt) |f_orig| {
+                    defer g.free(f_orig);
+                    const can_x = try g.alloc(f64, can.n);
+                    defer g.free(can_x);
+                    @memset(can_x, 0.0);
+                    const can_y = try g.alloc(f64, can.m);
+                    defer g.free(can_y);
+                    @memset(can_y, 0.0);
+                    const can_f = try g.alloc(f64, can.m);
+                    defer g.free(can_f);
+                    if (exact_presolve.buildCanonicalFarkasFromSigned(src_snap, &can, f_orig, can_f, opts.tolerance)) {
+                        if (try assembleVerifiedLpSolution(
+                            g,
+                            src_snap,
+                            src_snap_owned,
+                            &can,
+                            &can_owned,
+                            .infeasible,
+                            can_x,
+                            can_y,
+                            can_f,
+                            &.{},
+                            null,
+                            red_sol.lp.proof.iterations,
+                            opts.tolerance,
+                        )) |lp_val| {
+                            stats.certified += 1;
+                            const src_obj = sourceObjective(lp_val.source.objective_sense, lp_val.objective);
+                            return .{
+                                .allocator = g,
+                                .status = .infeasible,
+                                .lp = lp_val,
+                                .basis_certificate = null,
+                                .bounded_basis = null,
+                                .objective = lp_val.objective,
+                                .source_objective = src_obj,
+                                .stats = stats.*,
+                            };
+                        }
+                    }
+                }
+            }
+        },
+        .unbounded => {
+            const red_can = &red_sol.lp.canonical;
+            const n_red = pre.reduced.variables.items.len;
+            const ray_red = try g.alloc(f64, n_red);
+            defer g.free(ray_red);
+            var ray_ok = true;
+            for (0..n_red) |jr| {
+                var s = cert.Sum{};
+                s.add(red_can.sign[jr], red_sol.lp.proof.ray[red_can.first[jr]]);
+                if (red_can.second[jr]) |k| s.add(-red_sol.lp.proof.ray[k], 1.0);
+                const v = s.value() orelse {
+                    ray_ok = false;
+                    break;
+                };
+                ray_red[jr] = canonZero(v);
+            }
+            if (ray_ok) {
+                var post_u_opt = pre.postsolveUnbounded(g, red_sol.lp.x, ray_red) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => null,
+                };
+                if (post_u_opt) |*post_u| {
+                    defer post_u.deinit();
+                    var ray_obj = cert.Sum{};
+                    var max_abs_r: f64 = 0.0;
+                    for (src_snap.variables.items, post_u.ray) |vd, rv| {
+                        ray_obj.add(vd.cost, rv);
+                        max_abs_r = @max(max_abs_r, @abs(rv));
+                    }
+                    if (ray_obj.valid and ray_obj.negative and !ray_obj.zero()) {
+                        if (ray_obj.value()) |obj_v| {
+                            const shift = computeRayPow2Shift(@abs(obj_v), max_abs_r, @max(1.0, 2.0 * opts.tolerance));
+                            var scale_ok = true;
+                            if (shift > 0) {
+                                for (post_u.ray) |*rv| {
+                                    if (rv.* != 0.0) {
+                                        const sv = std.math.ldexp(rv.*, shift);
+                                        if (!std.math.isFinite(sv)) {
+                                            scale_ok = false;
+                                            break;
+                                        }
+                                        rv.* = canonZero(sv);
+                                    }
+                                }
+                            }
+                            if (scale_ok) {
+                                const can_x = try g.alloc(f64, can.n);
+                                defer g.free(can_x);
+                                @memset(can_x, 0.0);
+                                const can_y = try g.alloc(f64, can.m);
+                                defer g.free(can_y);
+                                @memset(can_y, 0.0);
+                                const can_ray = try g.alloc(f64, can.n);
+                                defer g.free(can_ray);
+                                @memset(can_ray, 0.0);
+
+                                for (src_snap.variables.items, 0..) |v, j| {
+                                    if (std.math.isFinite(v.lower)) {
+                                        const diff = post_u.x[j] - v.lower;
+                                        can_x[can.first[j]] = if (std.math.isFinite(diff) and diff > 0.0) diff else 0.0;
+                                        can_ray[can.first[j]] = if (post_u.ray[j] > 0.0) post_u.ray[j] else 0.0;
+                                    } else if (std.math.isFinite(v.upper)) {
+                                        const diff = v.upper - post_u.x[j];
+                                        can_x[can.first[j]] = if (std.math.isFinite(diff) and diff > 0.0) diff else 0.0;
+                                        can_ray[can.first[j]] = if (post_u.ray[j] < 0.0) -post_u.ray[j] else 0.0;
+                                    } else {
+                                        const k_neg = can.second[j].?;
+                                        if (post_u.x[j] >= 0.0) {
+                                            can_x[can.first[j]] = post_u.x[j];
+                                        } else {
+                                            can_x[k_neg] = -post_u.x[j];
+                                        }
+                                        if (post_u.ray[j] >= 0.0) {
+                                            can_ray[can.first[j]] = post_u.ray[j];
+                                        } else {
+                                            can_ray[k_neg] = -post_u.ray[j];
+                                        }
+                                    }
+                                }
+
+                                if (try assembleVerifiedLpSolution(
+                                    g,
+                                    src_snap,
+                                    src_snap_owned,
+                                    &can,
+                                    &can_owned,
+                                    .unbounded,
+                                    can_x,
+                                    can_y,
+                                    &.{},
+                                    can_ray,
+                                    null,
+                                    red_sol.lp.proof.iterations,
+                                    opts.tolerance,
+                                )) |lp_val| {
+                                    stats.certified += 1;
+                                    const src_obj = sourceObjective(lp_val.source.objective_sense, lp_val.objective);
+                                    return .{
+                                        .allocator = g,
+                                        .status = .unbounded,
+                                        .lp = lp_val,
+                                        .basis_certificate = null,
+                                        .bounded_basis = null,
+                                        .objective = lp_val.objective,
+                                        .source_objective = src_obj,
+                                        .stats = stats.*,
+                                    };
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        else => {},
+    }
+
+    stats.presolve_fallbacks += 1;
+    return null;
+}
+
+// ---------------------------------------------------------------------------
 // Core Solver Pipeline
 // ---------------------------------------------------------------------------
 
@@ -4400,6 +5660,7 @@ fn solveInternal(
         defer g.free(b_status);
 
         var is_unb = false;
+        const ray_target = @max(1.0, 2.0 * opts.tolerance);
         for (src_snap.variables.items, 0..) |v, j| {
             const fl = std.math.isFinite(v.lower);
             const fu = std.math.isFinite(v.upper);
@@ -4408,7 +5669,8 @@ fn solveInternal(
                     b_status[j] = if (fu and v.lower == v.upper) .fixed else .at_lower;
                 } else {
                     is_unb = true;
-                    can_ray[if (can.second[j]) |k| k else can.first[j]] = 1.0;
+                    const shift = computeRayPow2Shift(v.cost, 1.0, ray_target);
+                    can_ray[if (can.second[j]) |k| k else can.first[j]] = std.math.ldexp(@as(f64, 1.0), shift);
                     break;
                 }
             } else if (v.cost < 0.0) {
@@ -4424,7 +5686,8 @@ fn solveInternal(
                     }
                 } else {
                     is_unb = true;
-                    can_ray[can.first[j]] = 1.0;
+                    const shift = computeRayPow2Shift(-v.cost, 1.0, ray_target);
+                    can_ray[can.first[j]] = std.math.ldexp(@as(f64, 1.0), shift);
                     break;
                 }
             } else {
@@ -4513,6 +5776,12 @@ fn solveInternal(
             return coldFallback(g, src_snap, src_snap_owned, &can, &can_owned, opts, guard, stats);
         }
         return error.UncertifiedSolution;
+    }
+
+    if (opts.exact_presolve and warm_basis == null) {
+        if (try trySolveWithExactPresolve(g, src_snap, src_snap_owned, opts, start, guard, stats)) |sol| {
+            return sol;
+        }
     }
 
     var engine = try DualEngine.init(g, src_snap, warm_basis, opts, stats);
